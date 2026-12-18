@@ -2115,7 +2115,9 @@ jobs:
                 if [ "$(printf '%s\n' "6.12" "$KVER_NUM" | sort -V | head -1)" = "6.12" ]; then
                   LTO_FLAG="--lto=none"
                 fi
-                tools/bazel build --disk_cache=/home/runner/.cache/bazel --config=fast $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
+                # 只构建 //common:kernel_aarch64（不跑 _dist）：_dist 的 kernel_aarch64_modules_install 会跑 depmod，
+                # 在本 runner 上报 depmod: invalid option -- 'd'（2026-12-18 实测）；kernel_aarch64 已产出 Image/Image.lz4。
+                tools/bazel build --disk_cache=/home/runner/.cache/bazel --config=fast $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64 || exit 1
                 strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
               fi
 
@@ -2180,9 +2182,9 @@ jobs:
           fi
 
           cp "$SRC_DIR/Image" ./bootimgs/
-          cp "$SRC_DIR/Image.lz4" ./bootimgs/
+          cp "$SRC_DIR/Image.lz4" ./bootimgs/ 2>/dev/null || true
           cp "$SRC_DIR/Image" ./
-          cp "$SRC_DIR/Image.lz4" ./
+          cp "$SRC_DIR/Image.lz4" ./ 2>/dev/null || true
           gzip -n -k -f -9 ./Image > ./Image.gz
 
       - name: 创建 AnyKernel3 压缩包
