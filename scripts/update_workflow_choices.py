@@ -34,20 +34,25 @@ WORKFLOW = ROOT / ".github" / "workflows" / "kernel-custom.yml"
 
 # sub_level input key suffix -> data file (relative to repo root)
 VERSIONS = {
-    "5_10": "android12/5.10",
-    "5_15": "android13/5.15",
-    "6_1": "android14/6.1",
-    "6_6": "android15/6.6",
-    "6_12": "android16/6.12",
+    "a12_5_10": "android12/5.10",
+    "a13_5_10": "android13/5.10",
+    "a13_5_15": "android13/5.15",
+    "a14_5_15": "android14/5.15",
+    "a14_6_1": "android14/6.1",
+    "a15_6_6": "android15/6.6",
+    "a16_6_12": "android16/6.12",
+    "a17_6_18": "android17/6.18",
 }
 
-# data file (relative to repo root) -> matrix workflow file
 MATRIX_FILES = {
     "android12/5.10": "kernel-a12-5-10.yml",
+    "android13/5.10": "kernel-a13-5-10.yml",
     "android13/5.15": "kernel-a13-5-15.yml",
+    "android14/5.15": "kernel-a14-5-15.yml",
     "android14/6.1": "kernel-a14-6-1.yml",
     "android15/6.6": "kernel-a15-6-6.yml",
     "android16/6.12": "kernel-a16-6-12.yml",
+    "android17/6.18": "kernel-a17-6-18.yml",
 }
 
 ITEM_INDENT = "          - "
@@ -124,14 +129,18 @@ def sync_matrix_file(data: dict, wf_path: Path) -> tuple[bool, list[str], list[s
         if m and m.group(1) != "lts":
             existing_dates.add(m.group(1))
     max_date = max(existing_dates) if existing_dates else ""
+    has_revision = any("revision:" in "".join(it) for it in old_items)
 
     new_items = []
     for entry in sorted(data.get("entries", []), key=lambda e: e["date"]):
         if entry["date"] <= max_date or entry["date"] in existing_dates:
             continue
         sub = entry["kernel"].rsplit(".", 1)[-1]
-        new_items.append([f"{ITEM_PREFIX}- sub_level: \"{sub}\"\n",
-                          f"{FIELD_INDENT}os_patch_level: \"{entry['date']}\"\n"])
+        item = [f"{ITEM_PREFIX}- sub_level: \"{sub}\"\n",
+                f"{FIELD_INDENT}os_patch_level: \"{entry['date']}\"\n"]
+        if has_revision:
+            item.append(f"{FIELD_INDENT}revision: \"r1\"\n")
+        new_items.append(item)
 
     if not new_items:
         return False, [], []

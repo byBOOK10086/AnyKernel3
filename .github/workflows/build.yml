@@ -30,6 +30,26 @@ on:
       ksu_variant:
         required: true
         type: string
+      build_channel:
+        description: "构建通道：正式 (Release) 对齐官方发行版；最新 (HEAD) 跟随上游最新提交（仅用于标识与摘要）"
+        required: false
+        type: string
+        default: "正式 (Release)"
+      ksu_commit:
+        description: "BakaSU 专用：KernelSU 检出到该提交以对齐官方最新上传构建（留空跟随 main HEAD）"
+        required: false
+        type: string
+        default: ""
+      ksu_cert_size:
+        description: "FinaSU 专用：管理器签名证书 DER 尺寸（0x 十六进制，第二信任槽对齐用）"
+        required: false
+        type: string
+        default: ""
+      ksu_cert_hash:
+        description: "FinaSU 专用：管理器签名证书 SHA256（第二信任槽对齐用）"
+        required: false
+        type: string
+        default: ""
 
       # ==================== 可选配置 ====================
       version:
@@ -59,9 +79,13 @@ on:
         default: false
       use_kpm:
         required: true
-        type: string
-        default: "disabled (关闭)"
+        type: boolean
+        default: false
       use_rekernel:
+        required: false
+        type: boolean
+        default: false
+      use_nomount:
         required: false
         type: boolean
         default: false
@@ -73,6 +97,10 @@ on:
         required: true
         type: boolean
         default: true
+      ksu_mode:
+        required: false
+        type: string
+        default: "关闭"
       supp_op:
         required: false
         type: boolean
@@ -89,16 +117,11 @@ on:
         required: false
         type: boolean
         default: false
-      skip_incompatible:
-        description: "功能不兼容或无法使用时自动跳过该功能（不中断构建）"
-        required: false
-        type: boolean
-        default: false
 
 jobs:
   build-kernel:
     name: "${{ inputs.kernel_version }}.${{ inputs.display_sub || inputs.sub_level }}-${{ inputs.android_version }}-${{ inputs.os_patch_level }}-${{ inputs.ksu_variant }}"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # repo sync 重试（3 x 20 分钟）+ 完整构建需要 60 分钟以上的余量
     timeout-minutes: 90
 
@@ -106,7 +129,6 @@ jobs:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_NOHASHDIR: "true"
       CCACHE_HARDLINK: "true"
-      SKIP_INCOMPATIBLE: ${{ inputs.skip_incompatible }}
 
     steps:
       - name: 构建信息摘要
@@ -119,17 +141,18 @@ jobs:
           echo "子版本号      : ${{ inputs.sub_level }}"
           echo "补丁级别      : ${{ inputs.os_patch_level }}"
           echo "KSU 变体      : ${{ inputs.ksu_variant }}"
+          echo "构建通道      : ${{ inputs.build_channel }}"
           echo "构建时间      : ${{ inputs.build_time }}"
           echo "SUSFS 状态    : ${{ inputs.enable_susfs }}"
           echo "ZRAM 压缩     : ${{ inputs.use_zram }}"
           echo "BBG 补丁      : ${{ inputs.use_bbg }}"
           echo "网络增强      : ${{ inputs.use_net_enhance }}"
-          echo "KPM 功能      : ${{ inputs.use_kpm }}"
+          echo "KPM 功能      : ${{ inputs.use_kpm && '开启' || '关闭' }}"
+          echo "NoMount 元模块: ${{ inputs.use_nomount && '开启' || '关闭' }}"
           echo "Re-Kernel     : ${{ inputs.use_rekernel }}"
           echo "CVE-2026-43499: ${{ inputs.cve_2026_43499_patch }}"
           echo "Droidspaces   : ${{ inputs.droidspaces }}"
           echo "NTSync        : ${{ inputs.droidspaces_ntsync }}"
-          echo "兼容跳过      : ${{ inputs.skip_incompatible }}"
           echo "产物上传模式  : ${{ inputs.artifact_upload_mode }}"
           echo "========================================"
 
@@ -251,74 +274,42 @@ jobs:
 
       - name: 克隆依赖仓库
         run: |
+          # 依赖克隆可能遇到瞬时网络错误；递增等待并随机错峰，避免矩阵任务同时重试。
+          # 每次克隆前清理目标目录，防止上次中断的残留使后续尝试必然失败。
+          clone_with_retry() {
+            local repository="$1" destination="$2"
+            shift 2
+            local attempt delay rc=1
+            for attempt in 1 2 3 4 5; do
+              echo "克隆 $repository（第 $attempt/5 次）..."
+              rm -rf -- "$destination" || return 1
+              if git clone "$repository" "$destination" "$@"; then
+                return 0
+              else
+                rc=$?
+              fi
+              if [ "$attempt" -lt 5 ]; then
+                delay=$((15 * (1 << (attempt - 1)) + RANDOM % 10))
+                echo "::warning::克隆 $repository 失败（退出码 $rc），${delay} 秒后重试"
+                sleep "$delay" || return 1
+              fi
+            done
+            rm -rf -- "$destination" || return 1
+            echo "克隆 $repository 失败，已用尽 5 次尝试（退出码 $rc）" >&2
+            return "$rc"
+          }
+
           ANYKERNEL_BRANCH="gki-2.0"
-          SUSFS_BRANCH="gki-${{ inputs.android_version }}-${{ inputs.kernel_version }}"
 
           echo "克隆 AnyKernel3..."
-          git clone https://github.com/WildKernels/AnyKernel3.git -b "$ANYKERNEL_BRANCH"
+          clone_with_retry https://github.com/WildKernels/AnyKernel3.git AnyKernel3 -b "$ANYKERNEL_BRANCH"
           rm -rf AnyKernel3/.git
 
-          echo "克隆 SUSFS (分支: $SUSFS_BRANCH)..."
-          if [ "${{ inputs.ksu_variant }}" == "SukiSU" ]; then
-            if ! git clone https://github.com/ShirkNeko/susfs4ksu.git -b "$SUSFS_BRANCH" 2>/dev/null; then
-              echo "ShirkNeko 仓库未找到分支 $SUSFS_BRANCH，回退到 simonpunk 原版..."
-              git clone https://gitlab.com/simonpunk/susfs4ksu.git -b "$SUSFS_BRANCH"
-            fi
-          else
-            git clone https://gitlab.com/simonpunk/susfs4ksu.git -b "$SUSFS_BRANCH"
-          fi
-
-          # XECKernelPro：susfs4ksu 必须钉死在与 XECKernelPro 树同一张固定表上
-          #（来源：XECKernelPro 仓库 build-susfs-gki.yml，2026-10-12 用 GitLab API
-          # 解析的各分支尖端）。上游 2026-10-24 起的 50_ 补丁切到了新集成 API
-          #（引用 my_setprocattr / ksu_setup_preinit_file / ksu_preinit_handle_post_
-          # execveat 等符号），XECKernelPro 树没有这些符号；而且 SUSFS 的内核 ABI
-          #（结构体布局、CMD 集合）与用户态 xudc 一一对应，跟着分支头跑 = 静默错配。
-          if [ "${{ inputs.ksu_variant }}" == "XECKernelPro" ]; then
-            case "$SUSFS_BRANCH" in
-              gki-android12-5.10) XEC_SUSFS_SHA=13e7da018ddd41341b9d6ab1b279f4e712789d9e ;;
-              gki-android13-5.10) XEC_SUSFS_SHA=2837d10b68bacbd7f06758d301237e8f8b363adb ;;
-              gki-android13-5.15) XEC_SUSFS_SHA=138a6641afd25fb04f803361232c44ef2e033e61 ;;
-              gki-android14-5.15) XEC_SUSFS_SHA=1f88baa37858183a45c62ad5aea315f27b3a8fc1 ;;
-              gki-android14-6.1)  XEC_SUSFS_SHA=17dc6b683b26e036242bfcfe86b33c5982590237 ;;
-              gki-android15-6.6)  XEC_SUSFS_SHA=a0f9c59e2243f8a5db955f4ad1686d5e0ad26e1a ;;
-              gki-android16-6.12) XEC_SUSFS_SHA=b213c54126fb243595ce7876e91d84d6e0861fec ;;
-              *) XEC_SUSFS_SHA="" ;;
-            esac
-            if [ -n "$XEC_SUSFS_SHA" ]; then
-              echo "XECKernelPro: 固定 susfs4ksu -> $XEC_SUSFS_SHA（与 XECKernelPro GKI 构建的 ABI 固定表一致）"
-              git -C susfs4ksu checkout "$XEC_SUSFS_SHA" 2>/dev/null || {
-                git -C susfs4ksu fetch --depth=200 origin "$XEC_SUSFS_SHA" >/dev/null 2>&1 || true
-                git -C susfs4ksu checkout "$XEC_SUSFS_SHA"
-              }
-              SUSFS_LATEST_COMMIT_DATE=$(git -C susfs4ksu log -1 --date=format:'%Y-%m-%d %H:%M:%S %z' --format='%cd')
-              echo "实际使用 SUSFS 提交日期: $SUSFS_LATEST_COMMIT_DATE"
-            fi
-          fi
-
-          CONFIG_FILE="config/config"
-          if [ -f "$CONFIG_FILE" ]; then
-            CUSTOM_ENABLED=$(grep "^custom=" "$CONFIG_FILE" | cut -d'=' -f2)
-            if [ "$CUSTOM_ENABLED" == "true" ]; then
-              CUSTOM_COMMIT=$(grep "^${SUSFS_BRANCH}=" "$CONFIG_FILE" | cut -d'=' -f2)
-              if [ -n "$CUSTOM_COMMIT" ]; then
-                echo "切换 SUSFS 到自定义提交: $CUSTOM_COMMIT"
-                cd susfs4ksu
-                git checkout "$CUSTOM_COMMIT"
-                cd ..
-              fi
-            fi
-          fi
-
-          SUSFS_LATEST_COMMIT_DATE=$(git -C susfs4ksu log -1 --date=format:'%Y-%m-%d %H:%M:%S %z' --format='%cd')
-          echo "SUSFS_LATEST_COMMIT_DATE=$SUSFS_LATEST_COMMIT_DATE" >> $GITHUB_ENV
-          echo "SUSFS 仓库最新提交日期: $SUSFS_LATEST_COMMIT_DATE"
-
           echo "准备补丁资源..."
-          git clone https://github.com/WildKernels/kernel_patches.git
-          git clone https://github.com/ShirkNeko/SukiSU_patch.git
+          clone_with_retry https://github.com/WildKernels/kernel_patches.git kernel_patches
+          clone_with_retry https://github.com/ShirkNeko/SukiSU_patch.git SukiSU_patch
           echo "使用当前仓库补丁目录: $ZZH_PATCHES"
-          git clone https://github.com/Numbersf/Action-Build.git --depth=1
+          clone_with_retry https://github.com/Numbersf/Action-Build.git Action-Build --depth=1
 
       - name: 初始化并同步内核源码
         working-directory: ${{ env.KERNEL_ROOT }}
@@ -361,7 +352,8 @@ jobs:
               SYNC_OK=true
               break
             fi
-            echo "::warning title=repo sync 重试::第 ${SYNC_ATTEMPT}/3 次同步失败或超时，清理残留 git 进程后重试"
+            # 可恢复的重试只写日志；连续三次失败仍由下方 error 注解报告
+            echo "repo sync 重试：第 ${SYNC_ATTEMPT}/3 次同步失败或超时，清理残留 git 进程后重试"
             pkill -9 -f 'git-remote-https' 2>/dev/null || true
             pkill -9 -f 'android\.googlesource\.com' 2>/dev/null || true
             sleep 10
@@ -370,6 +362,24 @@ jobs:
             echo "::error::repo sync 连续 3 次尝试均失败（上游连接停滞或不可用）"
             exit 1
           fi
+
+          # 完整性守卫：repo sync 断点续传偶发留下检出不完整的项目，表现为目录里
+          # 只剩零散文件、缺 BUILD 文件，bazel 加载阶段会报
+          # "Every .bzl file must have a corresponding package"。
+          # 只校验 kleaf/BUILD.bazel（Bazel 包标识）：kleaf 目录存在却无 BUILD 文件
+          # 一定意味着检出不完整。不要校验具体的 .bzl 文件——旧分支（如 6.1 用的
+          # main-kernel-build-2023）kleaf 目录本就不含较晚才加入的脚本，会误报。
+          for KLEAF_DIR in \
+            prebuilts/clang/host/linux-x86/kleaf \
+            build/kernel/kleaf; do
+            if [ -d "$KLEAF_DIR" ] && [ ! -f "$KLEAF_DIR/BUILD.bazel" ]; then
+              PROJECT_DIR="${KLEAF_DIR%/kleaf}"
+              echo "::warning title=repo sync 完整性守卫::$KLEAF_DIR 缺少 BUILD.bazel，检出不完整，重新同步 $PROJECT_DIR"
+              timeout --kill-after=30 20m $REPO sync -c --force-sync --fail-fast "$PROJECT_DIR" \
+                || echo "::warning title=repo sync 完整性守卫::重同步 $PROJECT_DIR 失败，继续构建"
+            fi
+          done
+
           echo "REMOTE_BRANCH=$REMOTE_BRANCH" >> $GITHUB_ENV
 
       - name: 提取实际子版本号
@@ -400,15 +410,6 @@ jobs:
             "${{ inputs.kernel_version }}" \
             "$ACTUAL_SUBLEVEL" \
             "$GITHUB_WORKSPACE/security_patch"; then
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=CVE-2026-43499 已跳过::修复链应用失败（可能不兼容当前内核子版本），已跳过该功能继续构建"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **CVE-2026-43499 修复链** 已自动跳过：修复链应用失败（可能不兼容当前内核子版本）（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "CVE_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
             echo "::error::CVE-2026-43499 修复链应用失败"
             exit 1
           fi
@@ -416,28 +417,24 @@ jobs:
       - name: 修复 glibc 2.38 兼容性
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
-          RAW_SUB="${{ inputs.sub_level }}"
-          [[ ! "$RAW_SUB" =~ ^[0-9]+$ ]] && CURRENT_SUB=99999 || CURRENT_SUB=$RAW_SUB
+          # glibc 2.38+ 上 -D_GNU_SOURCE 编译的 libsubcmd 会把 strtol 族重定向到
+          # __isoc23_strtol；旧版 tools/bpf/resolve_btfids/Makefile 构建 subcmd 时
+          # 不传内核侧 CFLAGS（编译走系统头文件，链接旧工具链时报 undefined
+          # symbol）。按 Makefile 是否仍为旧格式（subcmd 构建行没有
+          # EXTRA_CFLAGS）检测并修复，不再按子版本号猜测上游回移点，
+          # android14-5.15.110 等旧分支同样命中。
+          GLIBC_VERSION=$(ldd --version 2>/dev/null | head -n 1 | awk '{print $NF}')
 
-          NEEDS_FIX=false
-          if [[ "${{ inputs.android_version }}" == "android13" && "${{ inputs.kernel_version }}" == "5.10" && $CURRENT_SUB -le 186 ]] ||
-             [[ "${{ inputs.android_version }}" == "android13" && "${{ inputs.kernel_version }}" == "5.15" && $CURRENT_SUB -le 119 ]] ||
-             [[ "${{ inputs.android_version }}" == "android14" && "${{ inputs.kernel_version }}" == "6.1" && $CURRENT_SUB -le 43 ]]; then
-            NEEDS_FIX=true
-          fi
+          if grep -q '\$(Q)\$(MAKE) -C \$(SUBCMD_SRC) OUTPUT=' tools/bpf/resolve_btfids/Makefile 2>/dev/null \
+            && [ "$(printf '%s\n' "2.38" "$GLIBC_VERSION" | sort -V | head -n1)" = "2.38" ]; then
+            echo "应用 glibc 2.38 兼容性修复..."
+            sed -i '/\$(Q)\$(MAKE) -C \$(SUBCMD_SRC) OUTPUT=\$(abspath \$(dir \$@))\/ \$(abspath \$@)/s//$(Q)$(MAKE) -C $(SUBCMD_SRC) EXTRA_CFLAGS="$(CFLAGS)" OUTPUT=$(abspath $(dir $@))\/ $(abspath $@)/' tools/bpf/resolve_btfids/Makefile 2>/dev/null || true
 
-          if [ "$NEEDS_FIX" = true ]; then
-            GLIBC_VERSION=$(ldd --version 2>/dev/null | head -n 1 | awk '{print $NF}')
-            if [ "$(printf '%s\n' "2.38" "$GLIBC_VERSION" | sort -V | head -n1)" = "2.38" ]; then
-              echo "应用 glibc 2.38 兼容性修复..."
-              sed -i '/\$(Q)\$(MAKE) -C \$(SUBCMD_SRC) OUTPUT=\$(abspath \$(dir \$@))\/ \$(abspath \$@)/s//$(Q)$(MAKE) -C $(SUBCMD_SRC) EXTRA_CFLAGS="$(CFLAGS)" OUTPUT=$(abspath $(dir $@))\/ $(abspath $@)/' tools/bpf/resolve_btfids/Makefile 2>/dev/null || true
-
-              if [[ "${{ inputs.kernel_version }}" == "5.10" || "${{ inputs.kernel_version }}" == "5.15" ]]; then
-                sed -i '/char \*buf = NULL;/a int i;' tools/lib/subcmd/parse-options.c 2>/dev/null || true
-                sed -i 's/for (int i = 0; subcommands\[i\]; i++) {/for (i = 0; subcommands[i]; i++) {/' tools/lib/subcmd/parse-options.c 2>/dev/null || true
-                sed -i '/if (subcommands) {/a int i;' tools/lib/subcmd/parse-options.c 2>/dev/null || true
-                sed -i 's/for (int i = 0; subcommands\[i\]; i++)/for (i = 0; subcommands[i]; i++)/' tools/lib/subcmd/parse-options.c 2>/dev/null || true
-              fi
+            if [[ "${{ inputs.kernel_version }}" == "5.10" || "${{ inputs.kernel_version }}" == "5.15" ]]; then
+              sed -i '/char \*buf = NULL;/a int i;' tools/lib/subcmd/parse-options.c 2>/dev/null || true
+              sed -i 's/for (int i = 0; subcommands\[i\]; i++) {/for (i = 0; subcommands[i]; i++) {/' tools/lib/subcmd/parse-options.c 2>/dev/null || true
+              sed -i '/if (subcommands) {/a int i;' tools/lib/subcmd/parse-options.c 2>/dev/null || true
+              sed -i 's/for (int i = 0; subcommands\[i\]; i++)/for (i = 0; subcommands[i]; i++)/' tools/lib/subcmd/parse-options.c 2>/dev/null || true
             fi
           fi
 
@@ -451,27 +448,28 @@ jobs:
 
       - name: 确定 KernelSU 分支
         id: ksu-branch
+        if: inputs.ksu_mode != '禁用KSU'
         run: |
           variant_input="${{ inputs.ksu_variant }}"
 
           case "$variant_input" in
-            "ReSukiSU")
+            "BakaSU")
               BRANCH="-s main"
               ;;
-            "SukiSU")
+            "FinaSU")
+              BRANCH="-s master"
+              ;;
+            "SukiSU-Nova")
               if [ "${{ inputs.enable_susfs }}" = "false" ]; then
-                BRANCH="-s main"
+                BRANCH="main"
               else
-                BRANCH="-s builtin"
+                BRANCH="builtin"
               fi
               ;;
             "XECKernelPro")
-              # -s 让 bash 从 stdin 读脚本；fresh-main 作为 $1 传给 setup.sh，
-              # 由脚本内部 git checkout fresh-main。
-              # 2026-10-25 迁仓对齐：代码已从 byBOOK10086/xecpro(main) 迁至
-              # byBOOK10086/XECKernelPro(fresh-main)。
-              # 注意不能写成 BRANCH="fresh-main"，那样会变成 bash fresh-main。
-              BRANCH="-s fresh-main"
+              # XECKernelPro：默认分支 codex/next-31455 的最新代码；setup.sh 的参数是
+              # 「git checkout <ref>」（经 bash -s 传入，所以 -s 在前）。
+              BRANCH="-s codex/next-31455"
               ;;
             *)
               echo "未知变体: $variant_input" >&2
@@ -479,15 +477,15 @@ jobs:
               ;;
           esac
 
-          # 检查自定义提交 (仅对 SukiSU 生效)
+          # 检查自定义提交 (仅对 SukiSU-Nova 生效)
           CONFIG_FILE="config/config"
           if [ -f "$CONFIG_FILE" ]; then
             CUSTOM_ENABLED=$(grep "^custom=" "$CONFIG_FILE" | cut -d'=' -f2)
-            if [ "$CUSTOM_ENABLED" == "true" ] && [ "$variant_input" == "SukiSU" ]; then
+            if [ "$CUSTOM_ENABLED" == "true" ] && [ "$variant_input" == "SukiSU-Nova" ]; then
               SUKISU_COMMIT=$(grep "^sukisu=" "$CONFIG_FILE" | cut -d'=' -f2)
               if [ -n "$SUKISU_COMMIT" ]; then
-                BRANCH="-s $SUKISU_COMMIT"
-                echo "SukiSU 使用自定义提交: $SUKISU_COMMIT"
+                BRANCH="$SUKISU_COMMIT"
+                echo "SukiSU-Nova 使用自定义提交: $SUKISU_COMMIT"
               fi
             fi
           fi
@@ -496,24 +494,207 @@ jobs:
           echo "KSU 分支: $BRANCH"
 
       - name: 添加 KernelSU
+        if: inputs.ksu_mode != '禁用KSU'
         working-directory: ${{ env.KERNEL_ROOT }}
+        env:
+          KSU_COMMIT: ${{ inputs.ksu_commit }}
+          KSU_CERT_SIZE: ${{ inputs.ksu_cert_size }}
+          KSU_CERT_HASH: ${{ inputs.ksu_cert_hash }}
         run: |
           case "${{ inputs.ksu_variant }}" in
-            "SukiSU")
+            "SukiSU-Nova")
               echo "添加 ${{ inputs.ksu_variant }}..."
-              curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash $BRANCH
+              SUKISU_REPO="https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git"
+              SUKISU_API="https://git.nya.shirkneko.top:20003/api/v1/repos/shirkneko/SukiSU"
+              clone_sukisu() {
+                local ref="$1"
+                rm -rf KernelSU
+                if git clone --depth 1 --single-branch --no-tags --filter=blob:none --sparse \
+                    -b "$ref" "$SUKISU_REPO" KernelSU 2>/dev/null \
+                    && git -C KernelSU sparse-checkout set kernel uapi; then
+                  return 0
+                fi
+                rm -rf KernelSU
+                mkdir -p KernelSU
+                git -C KernelSU init -q
+                git -C KernelSU remote add origin "$SUKISU_REPO"
+                git -C KernelSU sparse-checkout init --cone
+                git -C KernelSU sparse-checkout set kernel uapi
+                if git -C KernelSU fetch --depth 1 --no-tags --filter=blob:none origin "$ref" 2>/dev/null; then
+                  git -C KernelSU checkout -q --detach FETCH_HEAD
+                  return 0
+                fi
+                rm -rf KernelSU
+                git clone --filter=blob:none --no-checkout --no-tags "$SUKISU_REPO" KernelSU
+                git -C KernelSU sparse-checkout init --cone
+                git -C KernelSU sparse-checkout set kernel uapi
+                git -C KernelSU checkout -q --detach "$ref"
+              }
+              for attempt in 1 2 3; do
+                if clone_sukisu "$BRANCH"; then
+                  break
+                fi
+                if [ "$attempt" -eq 3 ]; then
+                  echo "::error::拉取 SukiSU-Nova ($BRANCH) 失败"
+                  exit 1
+                fi
+                echo "::warning::拉取 SukiSU-Nova ($BRANCH) 失败（第 $attempt/3 次），10 秒后重试..."
+                sleep 10
+              done
+
+              # 挂载到内核驱动树（等价于上游 kernel/setup.sh，避免其全量 git clone）
+              DRIVER_DIR="$KERNEL_ROOT/common/drivers"
+              ln -sfn "$(realpath --relative-to="$DRIVER_DIR" "$KERNEL_ROOT/KernelSU/kernel")" "$DRIVER_DIR/kernelsu"
+              grep -q "obj-.*CONFIG_KSU.*kernelsu/" "$DRIVER_DIR/Makefile" || \
+                printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVER_DIR/Makefile"
+              if ! grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"; then
+                sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"
+              fi
+
+              # 通过上游 API 查询提交计数与最新正式标签，避免浅克隆依赖完整历史，
+              # 同时固定进 version.mk / Kbuild，防止编译期触发 fetch --unshallow 或重复请求上游。
+              SUKISU_COUNT_REF="main"
+              if [ -n "$KSU_COMMIT" ] && [ "$BRANCH" != "main" ] && [ "$BRANCH" != "builtin" ]; then
+                echo "SukiSU-Nova 使用自定义提交（$BRANCH），跳过管理器版本对齐"
+                SUKISU_COUNT_REF="$BRANCH"
+              elif [ -n "$KSU_COMMIT" ]; then
+                SUKISU_COUNT_REF="$KSU_COMMIT"
+              fi
+              SUKISU_HDR=$(mktemp)
+              if curl -fsSL --retry 3 --retry-delay 3 --max-time 30 -G \
+                  --data-urlencode "sha=$SUKISU_COUNT_REF" --data "limit=1" \
+                  -D "$SUKISU_HDR" -o /dev/null "$SUKISU_API/commits"; then
+                SUKISU_MAIN_COMMIT_COUNT=$(tr -d '\r' < "$SUKISU_HDR" | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | tail -n 1)
+              else
+                SUKISU_MAIN_COMMIT_COUNT=""
+              fi
+              rm -f "$SUKISU_HDR"
+              if [ -n "$KSU_COMMIT" ] && { [ "$BRANCH" = "main" ] || [ "$BRANCH" = "builtin" ]; }; then
+                if ! [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+                  echo "::error::无法从 SukiSU 上游 API 验证提交 $KSU_COMMIT"
+                  exit 1
+                fi
+                echo "SukiSU-Nova 内核版本由上游按 main 提交数计算（$((30000 + SUKISU_MAIN_COMMIT_COUNT + 996))），与管理器 $KSU_COMMIT 一致"
+              fi
+              SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "$SUKISU_API/releases/latest" 2>/dev/null \
+                | grep -o '"tag_name":"[^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+              if [ -z "$SUKISU_RELEASE_TAG" ]; then
+                SUKISU_RELEASE_TAG=$(curl -fsSL --retry 2 --max-time 15 "$SUKISU_API/tags?limit=10" 2>/dev/null \
+                  | grep -o '"name":"v[0-9][^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//' || true)
+              fi
+              if [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+                echo "SUKISU_MAIN_COMMIT_COUNT=$SUKISU_MAIN_COMMIT_COUNT" >> "$GITHUB_ENV"
+              fi
+              export SUKISU_MAIN_COMMIT_COUNT SUKISU_RELEASE_TAG
               bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU sukisu
               ;;
-            "ReSukiSU")
-              echo "添加 ReSukiSU..."
-              curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash $BRANCH
-              bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU resukisu
+            "BakaSU")
+              echo "添加 BakaSU..."
+              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash $BRANCH
+              # 内核侧 KernelSU 检出到官方最新上传 Manager 构建的同一提交
+              #（Kbuild 以 30700 + git 提交数 计算版本，与官方管理器 versionCode 同源同值），
+              # 保证内核 KSU 版本与拉取的管理器安装包严格一致
+              if [ -n "$KSU_COMMIT" ]; then
+                if ! git -C KernelSU checkout --detach "$KSU_COMMIT" 2>/dev/null; then
+                  git -C KernelSU fetch origin "$KSU_COMMIT"
+                  git -C KernelSU checkout --detach "$KSU_COMMIT"
+                fi
+                if [ "$(git -C KernelSU rev-parse HEAD)" != "$KSU_COMMIT" ]; then
+                  echo "::error::KernelSU 检出官方构建提交 $KSU_COMMIT 失败，无法对齐管理器版本"
+                  exit 1
+                fi
+                echo "KernelSU 已检出到官方上传构建提交 $KSU_COMMIT (KSU 版本 $((30700 + $(git -C KernelSU rev-list --count HEAD))))"
+              fi
+              bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU bakasu
+              ;;
+            "FinaSU")
+              echo "添加 ${{ inputs.ksu_variant }}..."
+              git clone https://github.com/LyraVoid/FinaSU.git KernelSU
+              # 内核侧检出到 get-manager 选定的提交：正式通道为 Release 标签提交，
+              # 最新通道为 build-manager.yml 最新构建提交；Kbuild 以 30000 + git
+              # 提交数计算版本，与对应管理器 versionCode 同源同值
+              if [ -n "$KSU_COMMIT" ]; then
+                if ! git -C KernelSU checkout --detach "$KSU_COMMIT" 2>/dev/null; then
+                  git -C KernelSU fetch origin "$KSU_COMMIT"
+                  git -C KernelSU checkout --detach "$KSU_COMMIT"
+                fi
+                if [ "$(git -C KernelSU rev-parse HEAD)" != "$KSU_COMMIT" ]; then
+                  echo "::error::KernelSU 检出官方构建提交 $KSU_COMMIT 失败，无法对齐管理器版本"
+                  exit 1
+                fi
+                echo "KernelSU 已检出到官方上传构建提交 $KSU_COMMIT (KSU 版本 $((30000 + $(git -C KernelSU rev-list --count HEAD))))"
+              fi
+              # FinaSU 自带的 kernel/setup.sh 仍克隆上游 tiann/KernelSU，此处手动完成
+              # in-tree 集成：软链驱动目录并挂载 Makefile / Kconfig
+              DRIVER_DIR="$KERNEL_ROOT/common/drivers"
+              ln -sfn "$(realpath --relative-to="$DRIVER_DIR" "$KERNEL_ROOT/KernelSU/kernel")" "$DRIVER_DIR/kernelsu"
+              grep -q "obj-.*CONFIG_KSU.*kernelsu/" "$DRIVER_DIR/Makefile" || \
+                echo 'obj-$(CONFIG_KSU) += kernelsu/' >> "$DRIVER_DIR/Makefile"
+              if ! grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"; then
+                sed -i "/endmenu/i source \"drivers/kernelsu/Kconfig\"" "$DRIVER_DIR/Kconfig"
+              fi
+              # SUSFS 场景：上游已树内原生集成，驱动侧无需补丁，
+              # 由 scripts/susfs_fixes/apply.sh 统一校验并应用内核侧主补丁
+
+              # 将 FinaSU 官方管理器签名证书注入内核第二信任槽（EXPECTED_SIZE2/HASH2）。
+              # 不注入时内核仅信任上游 KernelSU 默认槽，官方 KernelSU 管理器会抢占
+              # manager 身份，FinaSU 管理器显示"未安装"。
+              if [ -z "$KSU_CERT_SIZE" ] || [ -z "$KSU_CERT_HASH" ]; then
+                echo "管理器证书未由 get-manager 传入，回退到 FinaSU 最新 Release APK 提取..."
+                REL_APK=$(mktemp -d)/manager.apk
+                REL_JSON=""
+                for ATTEMPT in 1 2 3; do
+                  REL_JSON=$(curl -s --fail --max-time 30 \
+                    "https://api.github.com/repos/LyraVoid/FinaSU/releases/latest") \
+                    && [ -n "$REL_JSON" ] && break
+                  echo "获取 Release 信息失败，重试 ($ATTEMPT/3)..."
+                  sleep 5
+                done
+                REL_URL=$(printf '%s' "$REL_JSON" | python3 -c \
+                  "import json,sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d.get('assets',[]) if a['name'].endswith('.apk')))" 2>/dev/null || true)
+                if [ -z "$REL_URL" ]; then
+                  echo "::error::无法获取 FinaSU 管理器签名证书：get-manager 未传入且最新 Release 中没有 APK 资产，FinaSU 管理器将无法被内核识别"
+                  exit 1
+                fi
+                curl -sL --fail --retry 3 --max-time 300 -o "$REL_APK" "$REL_URL" || {
+                  echo "::error::下载 FinaSU Release APK 失败，无法提取管理器签名证书"
+                  exit 1
+                }
+                CERT_INFO=$(python3 "$GITHUB_WORKSPACE/scripts/finasu_compat/extract_manager_cert.py" "$REL_APK" | head -n1)
+                KSU_CERT_SIZE=$(echo "$CERT_INFO" | awk '{print $1}')
+                KSU_CERT_HASH=$(echo "$CERT_INFO" | awk '{print $2}')
+              fi
+              if [ -z "$KSU_CERT_SIZE" ] || [ -z "$KSU_CERT_HASH" ]; then
+                echo "::error::FinaSU 管理器签名证书提取失败，FinaSU 管理器将无法被内核识别"
+                exit 1
+              fi
+              echo "注入 FinaSU 管理器签名证书到内核第二信任槽: size=$KSU_CERT_SIZE sha256=$KSU_CERT_HASH"
+              awk -v size="$KSU_CERT_SIZE" -v hash="$KSU_CERT_HASH" '
+                !done && /^ccflags-y \+= -DEXPECTED_HASH=/ {
+                  print
+                  print "# injected by GKI_FinaSU_SUSFS: trust the official FinaSU manager via the second signature slot"
+                  print "KSU_EXPECTED_SIZE2 := " size
+                  print "KSU_EXPECTED_HASH2 := " hash
+                  print "KSU_SECOND_SIGNATURE_RELEASE := 1"
+                  done = 1
+                  next
+                }
+                { print }
+              ' KernelSU/kernel/Kbuild > KernelSU/kernel/Kbuild.new && mv KernelSU/kernel/Kbuild.new KernelSU/kernel/Kbuild
+              grep -q "^KSU_EXPECTED_SIZE2 := " KernelSU/kernel/Kbuild \
+                && grep -q "^KSU_EXPECTED_HASH2 := " KernelSU/kernel/Kbuild \
+                && grep -q "^KSU_SECOND_SIGNATURE_RELEASE := 1" KernelSU/kernel/Kbuild \
+                || { echo "::error::Kbuild 注入失败（锚点行缺失，FinaSU 上游 Kbuild 结构可能已变化）"; exit 1; }
+              # 与 SukiSU-Nova/BakaSU 一致：内核完整版本的 @<branch> 固定为品牌名
+              # （CI 检出的是 detached 提交，abbrev-ref 显示 @HEAD）；
+              # 必须在上方证书注入（awk 重写 Kbuild）之后调用
+              bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU finasu
               ;;
             "XECKernelPro")
               echo "添加 ${{ inputs.ksu_variant }}..."
-              curl -LSs "https://raw.githubusercontent.com/byBOOK10086/XECKernelPro/fresh-main/kernel/setup.sh" | bash $BRANCH
-              # XEC 源码已自带品牌标识（kernel/Kbuild 的 KSU_VERSION_FULL/KSU_MANAGER_PACKAGE），
-              # 无需再做 REPO_NAME 品牌改写。
+              curl -LSs "https://raw.githubusercontent.com/byBOOK10086/XECKernelPro/codex/next-31455/kernel/setup.sh" | bash $BRANCH
+              # XEC 源码自带品牌标识（kernel/Kbuild 的 KSU_VERSION_FULL / KSU_MANAGER_PACKAGE），
+              # 无需 ksu_post_setup.sh 的 REPO_NAME 改写。
               ;;
             *)
               echo "未知变体: ${{ inputs.ksu_variant }}" >&2
@@ -528,69 +709,154 @@ jobs:
             echo "KSU_LATEST_COMMIT_DATE=未知" >> $GITHUB_ENV
           fi
 
-      # SukiSU 的 builtin 分支（内建+SUSFS 产品线）与 main 分支相互独立，
-      # UAPI 版本落后于官方管理器（管理器按 main 分支构建，UAPI 4）。
-      # 内核 UAPI < 管理 UAPI 时，管理器首页会误报"需要更新内核"。
-      # 此步骤把官方 main 的 UAPI 2->4 内核侧提交移植到 builtin 检出：
-      #   - 86e9b3bf: scoped su-session driver fd (UAPI 3)
-      #   - dda78702: KSU_GET_INFO_FLAG_BUNDLED (UAPI 4, 仅 UAPI 号+flag 常量,
-      #     其 MODULE 部分依赖 builtin 不存在的 ksu_bundled，内建编译不参与)
-      # 若上游 builtin 日后自行同步 UAPI >= 4，本步骤自动跳过。
-      - name: 同步 SukiSU 内核 UAPI 版本（对齐官方管理器）
-        if: inputs.ksu_variant == 'SukiSU'
-        working-directory: ${{ env.KERNEL_ROOT }}
+      # 在内核源码和 KSU 准备完成后再获取 SUSFS，避免在前期集中拉取。
+      - name: 克隆 SUSFS 源码
+        if: inputs.enable_susfs && inputs.ksu_mode != '禁用KSU'
         run: |
-          # builtin 分支: kernel/include/uapi/supercall.h；main 分支: uapi/supercall.h
-          UAPI_FILE=""
-          for f in KernelSU/kernel/include/uapi/supercall.h KernelSU/uapi/supercall.h; do
-            if [ -f "$f" ]; then
-              UAPI_FILE="$f"
-              break
-            fi
-          done
-          if [ -z "$UAPI_FILE" ]; then
-            echo "::error::未找到 supercall.h，SukiSU 源码布局可能已变化"
-            exit 1
-          fi
+          set -euo pipefail
 
-          read_uapi() {
-            grep -ohE 'KERNEL_SU_UAPI_VERSION[^0-9]*[0-9]+' "$UAPI_FILE" | grep -oE '[0-9]+' | tail -n 1
+          clone_susfs() {
+            local repository="$1" rc
+            rm -rf -- susfs4ksu || return 1
+            if git clone "$repository" -b "$SUSFS_BRANCH" susfs4ksu; then
+              return 0
+            else
+              rc=$?
+            fi
+            rm -rf -- susfs4ksu || return 1
+            return "$rc"
           }
 
-          CURRENT_UAPI=$(read_uapi)
-          echo "builtin 分支当前 UAPI 版本: ${CURRENT_UAPI:-未知}"
+          clone_susfs_with_retry() {
+            local attempt delay rc=1
+            for attempt in 1 2 3 4 5; do
+              echo "克隆 $1（第 $attempt/5 次）..."
+              if clone_susfs "$1"; then
+                return 0
+              else
+                rc=$?
+              fi
+              if [ "$attempt" -lt 5 ]; then
+                delay=$((15 * (1 << (attempt - 1)) + RANDOM % 10))
+                echo "::warning::克隆 $1 失败（退出码 $rc），${delay} 秒后重试"
+                sleep "$delay" || return 1
+              fi
+            done
+            return "$rc"
+          }
 
-          if [ "${CURRENT_UAPI:-0}" -ge 4 ]; then
-            echo "上游已包含 UAPI >= 4，跳过本地对齐补丁"
+          # 克隆失败直接报错，避免遗漏所选功能后继续构建。
+          susfs_clone_failed() {
+            echo "::error::无法获取 SUSFS 分支 $1"
+            exit 1
+          }
+
+          SUSFS_BRANCH="gki-${{ inputs.android_version }}-${{ inputs.kernel_version }}"
+          if [ "$SUSFS_BRANCH" = "gki-android17-6.18" ]; then
+            SUSFS_REPO="https://github.com/LingLuo17/susfs4ksu.git"
           else
-            if ! patch -p1 --forward -d KernelSU < "$GITHUB_WORKSPACE/scripts/ksu_uapi_sync/builtin-uapi4.patch"; then
-              echo "::error::UAPI 对齐补丁应用失败：builtin 分支 supercall 代码可能已更新，请重新生成 scripts/ksu_uapi_sync/builtin-uapi4.patch"
-              exit 1
+            SUSFS_REPO="https://gitlab.com/simonpunk/susfs4ksu.git"
+          fi
+          echo "克隆 SUSFS (分支: $SUSFS_BRANCH, 仓库: $SUSFS_REPO)..."
+          clone_susfs_with_retry "$SUSFS_REPO" \
+            || susfs_clone_failed "$SUSFS_BRANCH"
+
+          # XECKernelPro：susfs4ksu 必须钉死在与树一致的固定表上（与 XECKernelPro
+          # 仓库 build-susfs-gki.yml 的 PINNED_SHA 同表），否则 SUSFS ABI/符号错配。
+          if [ "${{ inputs.ksu_variant }}" == "XECKernelPro" ]; then
+            case "$SUSFS_BRANCH" in
+              gki-android12-5.10) XEC_SUSFS_SHA=784ac9e6fd49bb02499b5b60c57ccc9d0c680204 ;;
+              gki-android13-5.10) XEC_SUSFS_SHA=d480b312d650601888550529695706f4a112e29e ;;
+              gki-android13-5.15) XEC_SUSFS_SHA=84df37836649478593c1d40492fa37267720699a ;;
+              gki-android14-5.15) XEC_SUSFS_SHA=a293ab199ff84b7482d57ece06b4199411cd5c01 ;;
+              gki-android14-6.1)  XEC_SUSFS_SHA=3042e23226e178dc18363a442955a68fd44ede9c ;;
+              gki-android15-6.6)  XEC_SUSFS_SHA=f98f08223bbf469cc0a1542166383d253557fc32 ;;
+              gki-android16-6.12) XEC_SUSFS_SHA=b213c54126fb243595ce7876e91d84d6e0861fec ;;
+              *) XEC_SUSFS_SHA="" ;;
+            esac
+            if [ -n "$XEC_SUSFS_SHA" ]; then
+              echo "XECKernelPro: 固定 susfs4ksu -> $XEC_SUSFS_SHA"
+              git -C susfs4ksu checkout "$XEC_SUSFS_SHA" 2>/dev/null || {
+                git -C susfs4ksu fetch --depth=200 origin "$XEC_SUSFS_SHA" >/dev/null 2>&1 || true
+                git -C susfs4ksu checkout "$XEC_SUSFS_SHA"
+              }
             fi
-            echo "已应用 UAPI 4 对齐补丁 (su-session fd + FLAG_BUNDLED)"
           fi
 
-          FINAL_UAPI=$(read_uapi)
-          if [ "${FINAL_UAPI:-0}" -ne 4 ]; then
-            echo "::error::UAPI 版本校验失败（期望 4，实际 ${FINAL_UAPI:-未知}）"
-            exit 1
+          CONFIG_FILE="config/config"
+          if [ -f "$CONFIG_FILE" ]; then
+            CUSTOM_ENABLED=$(grep "^custom=" "$CONFIG_FILE" | cut -d'=' -f2 || true)
+            if [ "$CUSTOM_ENABLED" == "true" ]; then
+              CUSTOM_COMMIT=$(grep "^${SUSFS_BRANCH}=" "$CONFIG_FILE" | cut -d'=' -f2 || true)
+              if [ -n "$CUSTOM_COMMIT" ]; then
+                echo "切换 SUSFS 到自定义提交: $CUSTOM_COMMIT"
+                git -C susfs4ksu checkout "$CUSTOM_COMMIT"
+              fi
+            fi
           fi
-          if ! grep -q "ksu_install_su_fd" KernelSU/kernel/supercall/supercall.c; then
-            echo "::error::ksu_install_su_fd 校验失败，UAPI 补丁不完整"
-            exit 1
-          fi
-          echo "内核 UAPI 已对齐官方管理器 (v4)，刷入后不再出现\"需要更新内核\"提示"
+          echo "SUSFS 实际提交: $(git -C susfs4ksu rev-parse HEAD)"
+          SUSFS_LATEST_COMMIT_DATE=$(git -C susfs4ksu log -1 --date=format:'%Y-%m-%d %H:%M:%S %z' --format='%cd')
+          echo "SUSFS_LATEST_COMMIT_DATE=$SUSFS_LATEST_COMMIT_DATE" >> "$GITHUB_ENV"
+          echo "SUSFS 仓库最新提交日期: $SUSFS_LATEST_COMMIT_DATE"
 
-      # SukiSU builtin 分支的 hook/lsm_hook.c 仍以旧签名调用
-      # security_add_hooks(hooks, count, "ksu")，6.8+ 内核要求 const struct lsm_id *，
-      # android16-6.12 GKI 编译直接失败；kpm/super_access.c 引用的
-      # netlink_kernel_cfg.cb_mutex 在 Linux 6.11 被移除，KPM 开启时同样失败。
-      # 补丁内部以 LINUX_VERSION_CODE 守卫，6.10 及以下内核行为不变，
-      # SukiSU 上游修复后按内容检测自动跳过。
-      - name: 应用 SukiSU 内核 API 兼容补丁 (6.8+ lsm_id / 6.11+ netlink cb_mutex)
-        if: inputs.ksu_variant == 'SukiSU'
+      - name: 计算 AnyKernel3 命名版本
         working-directory: ${{ env.KERNEL_ROOT }}
-        run: bash "$GITHUB_WORKSPACE/scripts/sukisu_compat/apply.sh" KernelSU
+        run: |
+          KSU_VERSION=""
+          if [ -n "${{ inputs.ksu_commit }}" ]; then
+            if [ "${{ inputs.ksu_variant }}" = "SukiSU-Nova" ] && [[ "${SUKISU_MAIN_COMMIT_COUNT:-}" =~ ^[0-9]+$ ]]; then
+              KSU_COUNT="$SUKISU_MAIN_COMMIT_COUNT"
+            elif [ -d KernelSU/.git ]; then
+              KSU_COUNT=$(git -C KernelSU rev-list --count "${{ inputs.ksu_commit }}" 2>/dev/null || echo "")
+            else
+              KSU_COUNT=""
+            fi
+            if [ -n "$KSU_COUNT" ]; then
+              case "${{ inputs.ksu_variant }}" in
+                SukiSU-Nova) KSU_VERSION=$((30000 + KSU_COUNT + 996)) ;;
+                BakaSU) KSU_VERSION=$((30700 + KSU_COUNT)) ;;
+                FinaSU) KSU_VERSION=$((30000 + KSU_COUNT)) ;;
+              esac
+            fi
+          fi
+          if [ "${{ inputs.ksu_mode }}" = "禁用KSU" ]; then
+            AK3_NAME="KSU-free-${CONFIG}"
+          elif [ -n "$KSU_VERSION" ]; then
+            AK3_NAME="${{ inputs.ksu_variant }}-${KSU_VERSION}-${CONFIG}"
+          else
+            AK3_NAME="${{ inputs.ksu_variant }}_kernel-${CONFIG}"
+          fi
+          echo "AK3_NAME=$AK3_NAME" >> $GITHUB_ENV
+          echo "AnyKernel3 命名: $AK3_NAME"
+
+      # FinaSU 的内核侧 SUSFS 集成已并入 scripts/susfs_fixes/apply.sh：
+      # 上游自 5b83330b（2026-10-23）起树内原生集成 SUSFS，与 SukiSU-Nova/BakaSU
+      # 同为「驱动侧不打补丁」形态，由「应用 SUSFS 补丁」步骤统一校验并应用
+
+      # SukiSU-Nova 的 builtin 分支（内建+SUSFS 产品线）与 main 分支相互独立，
+      # 官方管理器 APK 始终按 main 分支构建。main 抬升
+      # KERNEL_SU_UAPI_VERSION 时（如 3b60791 UAPI 6 新增
+      # KSU_IOCTL_LOOKUP_SYMBOLS + KSU_GET_INFO_FLAG_PREINIT），builtin
+      # 检出内核 UAPI 落后于管理器，首页报"需要更新内核"
+      # （Natives.kt: managerUAPIVersion > kernelUAPIVersion）。
+      # 此步骤动态同步：读取官方 main 的 uapi/supercall.h，把缺失常量/结构
+      # 按 main 原文移植进 builtin 检出并抬升 UAPI 号，UAPI >= 6 时附带
+      # 注入 LOOKUP_SYMBOLS 处理器 + symbol_resolver 内核侧能力；
+      # builtin 的 UAPI 不低于 main 时直接跳过（当前两者均为 UAPI 6），
+      # 保留以便 main 再次抬升时自动补齐。
+      - name: 同步 SukiSU-Nova 内核 UAPI 版本（对齐官方管理器）
+        if: inputs.ksu_variant == 'SukiSU-Nova' && inputs.ksu_mode != '禁用KSU'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: bash "$GITHUB_WORKSPACE/scripts/sukisu_uapi_sync/sync.sh" KernelSU
+
+      # builtin 在 app 启动路径（hook/setuid_hook.c）对管理器与授权应用直接
+      # disable_seccomp()，管理器首页 "Seccomp 状态" 显示"未启用"；main 分支 /
+      # BakaSU 为保留过滤器的"过滤模式"。builtin 尚无此实现，本地补齐
+      #（5.10+ 放行 reboot 的 action cache，更早内核维持原行为）。
+      - name: 应用 SukiSU-Nova seccomp 过滤模式补丁
+        if: inputs.ksu_variant == 'SukiSU-Nova' && inputs.ksu_mode != '禁用KSU'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: bash "$GITHUB_WORKSPACE/scripts/sukisu_seccomp_filter/apply.sh" KernelSU
 
       - name: 应用 SUSFS 补丁
         if: inputs.enable_susfs
@@ -606,25 +872,51 @@ jobs:
       - name: 克隆 Droidspaces 补丁仓库
         if: inputs.droidspaces != 'off'
         run: |
-          if git clone --depth 1 https://github.com/ravindu644/Droidspaces-OSS.git /tmp/Droidspaces-OSS; then
-            echo "DROIDSPACES_PATCHES=/tmp/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI" >> $GITHUB_ENV
-          elif [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-            echo "::warning title=Droidspaces 已跳过::Droidspaces 补丁仓库克隆失败，已跳过 Droidspaces 功能"
-            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-              echo "" >> "$GITHUB_STEP_SUMMARY"
-              echo "> ⏭️ **Droidspaces（虚拟化支持）** 已自动跳过：补丁仓库克隆失败（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-            fi
-            echo "DROIDSPACES_SKIPPED=true" >> "$GITHUB_ENV"
-          else
+          if ! git clone --depth 1 https://github.com/ravindu644/Droidspaces-OSS.git /tmp/Droidspaces-OSS; then
             echo "::error::Droidspaces 补丁仓库克隆失败"
             exit 1
           fi
+          echo "DROIDSPACES_PATCHES=/tmp/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI" >> $GITHUB_ENV
 
       - name: 备份基准 defconfig
         run: cp "$DEFCONFIG" "$DEFCONFIG.orig"
 
+      - name: 集成 NoMount 挂载元模块
+        if: inputs.use_nomount
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          # NoMount 在 fs/ 层注册子系统，不依赖传统挂载点，可与任意 KSU 变体及 SUSFS 共存。
+          # 必须在「备份基准 defconfig」之后追加 CONFIG_NOMOUNT，6.1+ 的 bazel fragment 才能捕获。
+          set -euo pipefail
+          NOMOUNT_SETUP_URL="https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh"
+
+          nomount_cleanup() {
+            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors "$NOMOUNT_SETUP_URL" \
+              | bash -s -- --cleanup >/dev/null 2>&1 || true
+          }
+          nomount_fail() {
+            nomount_cleanup
+            echo "::error::$1"
+            exit 1
+          }
+
+          echo "拉取并执行 NoMount 上游集成脚本 (dev)..."
+          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$NOMOUNT_SETUP_URL" | bash -s -- dev; then
+            nomount_fail "NoMount 集成脚本执行失败"
+          fi
+          [ -L "fs/nomount" ] || nomount_fail "NoMount 集成后 fs/nomount 软链接缺失"
+          grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig || nomount_fail "NoMount 集成后 fs/Kconfig 未注册"
+          echo "NoMount 集成完成，commit: $(git -C NoMount rev-parse HEAD)"
+
+          if ! grep -q '^CONFIG_NOMOUNT=y' "$DEFCONFIG"; then
+            echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
+            echo "已启用 CONFIG_NOMOUNT=y"
+          else
+            echo "CONFIG_NOMOUNT=y 已存在，跳过"
+          fi
+
       - name: 集成 Droidspaces 支持
-        if: inputs.droidspaces != 'off' && env.DROIDSPACES_SKIPPED != 'true'
+        if: inputs.droidspaces != 'off'
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
           KERNEL_VER="${{ inputs.kernel_version }}"
@@ -646,15 +938,6 @@ jobs:
               ;;
           esac
           if [ ! -f "$PATCH_FILE" ]; then
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=Droidspaces 已跳过::未找到补丁文件 $PATCH_FILE，已跳过 Droidspaces 功能"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **Droidspaces（虚拟化支持）** 已自动跳过：未找到补丁文件 $PATCH_FILE（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "DROIDSPACES_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
             echo "::error::未找到 Droidspaces 补丁文件: $PATCH_FILE"
             exit 1
           fi
@@ -760,7 +1043,7 @@ jobs:
           fi
 
       - name: 注入 NTSync 内核配置
-        if: inputs.droidspaces != 'off' && inputs.droidspaces_ntsync && env.DROIDSPACES_SKIPPED != 'true'
+        if: inputs.droidspaces != 'off' && inputs.droidspaces_ntsync
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
           set -e
@@ -791,33 +1074,146 @@ jobs:
           esac
 
           ntsync_fail() {
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=NTSync 已跳过::$1，已跳过 NTSync 功能"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **NTSync** 已自动跳过：$1（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "NTSYNC_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
             echo "::error::$1"
             exit 1
           }
 
-          echo "自动选择 NTSync 补丁: ${NTSYNC_PATCH}.patch"
-          if ! wget -q "https://raw.githubusercontent.com/Goldzxcbug/Droidspaces_Kernel_patch/refs/heads/main/NTsync/ntsync_base.patch"; then
-            ntsync_fail "NTSync 基础补丁下载失败"
-          fi
-          if ! wget -q "https://raw.githubusercontent.com/Goldzxcbug/Droidspaces_Kernel_patch/refs/heads/main/NTsync/${NTSYNC_PATCH}.patch"; then
-            ntsync_fail "NTSync 平台补丁 ${NTSYNC_PATCH}.patch 下载失败"
+          NTSYNC_PATCH_URL="https://raw.githubusercontent.com/Goldzxcbug/Droidspaces_Kernel_patch/refs/heads/main/NTsync"
+          NTSYNC_COMPAT_HEADER="$GITHUB_WORKSPACE/scripts/ntsync_compat/ntsync_lockdep_compat.h"
+
+          # 平台接线：Kconfig/Makefile 直接幂等写入。
+          # 上游平台补丁把「接线」和「lockdep 回移」混在一个 patch 里，任一上下文漂移都会让整步失败；
+          # 接线本身只有两行，独立写入后不再受上游补丁上下文影响。
+          ntsync_wire_misc() {
+            if ! grep -q '^config NTSYNC$' drivers/misc/Kconfig; then
+              awk '
+                !done && /^endmenu$/ {
+                  print "config NTSYNC"
+                  print "\ttristate \"NT synchronization primitive emulation\""
+                  print "\tdefault\tm"
+                  print "\thelp"
+                  print "\t  This module provides kernel support for emulation of Windows NT"
+                  print "\t  synchronization primitives. It is not a hardware driver."
+                  print ""
+                  print "\t  To compile this driver as a module, choose M here: the"
+                  print "\t  module will be called ntsync."
+                  print ""
+                  print "\t  If unsure, say N."
+                  print ""
+                  done = 1
+                }
+                { print }
+              ' drivers/misc/Kconfig > drivers/misc/Kconfig.ntsync &&
+                mv drivers/misc/Kconfig.ntsync drivers/misc/Kconfig
+            else
+              # 已存在但被标 BROKEN（6.12 主线）时摘掉依赖，否则该符号永远不可见。
+              ntsync_strip_broken
+            fi
+
+            if ! grep -Fq 'obj-$(CONFIG_NTSYNC)' drivers/misc/Makefile; then
+              printf 'obj-$(CONFIG_NTSYNC)\t\t+= ntsync.o\n' >> drivers/misc/Makefile
+            fi
+
+            ntsync_wired
+          }
+
+          # lockdep 兼容层：v5.13 才引入 lockdep_assert()/LOCK_STATE_*。
+          # 上游平台补丁的 include/linux/lockdep.h hunk 期望 lockdep_assert_none_held_once()（v5.13+），
+          # 在 5.10 上必然 reject，而 kernel/locking/lockdep.c 却会被改掉 —— 半应用的内核根本编译不过。
+          # 这里只补驱动实际用到的两个符号，不动内核 core locking 代码，语义与上游一致。
+          ntsync_inject_lockdep_compat() {
+            cp "$NTSYNC_COMPAT_HEADER" drivers/misc/ntsync_lockdep_compat.h
+            if ! grep -q 'ntsync_lockdep_compat.h' drivers/misc/ntsync.c; then
+              sed -i 's|^#define NTSYNC_NAME|#include "ntsync_lockdep_compat.h"\n\n#define NTSYNC_NAME|' drivers/misc/ntsync.c
+            fi
+            grep -q 'ntsync_lockdep_compat.h' drivers/misc/ntsync.c
+          }
+
+          ntsync_has_lockdep_api() {
+            grep -q 'define lockdep_assert(' include/linux/lockdep.h &&
+              grep -q 'LOCK_STATE_NOT_HELD' include/linux/lockdep.h
+          }
+
+          # 6.12 主线已带 NTSYNC 源码，但 Kconfig 里标了 depends on BROKEN，
+          # 此时不能算「已集成」，否则 defconfig 的 CONFIG_NTSYNC=y 会被 Kconfig 丢弃。
+          ntsync_kconfig_block() {
+            awk '
+              /^config NTSYNC$/ { inblk = 1; print; next }
+              inblk && /^(config |menuconfig |endmenu|source |menu )/ { exit }
+              inblk { print }
+            ' drivers/misc/Kconfig
+          }
+
+          ntsync_kconfig_wired() {
+            grep -q '^config NTSYNC$' drivers/misc/Kconfig &&
+              ! ntsync_kconfig_block |
+                grep -q '^[[:space:]]*depends on[[:space:]]*BROKEN[[:space:]]*$'
+          }
+
+          ntsync_strip_broken() {
+            grep -q '^config NTSYNC$' drivers/misc/Kconfig || return 0
+            awk '
+              /^config NTSYNC$/ { inblk = 1; print; next }
+              inblk && /^(config |menuconfig |endmenu|source |menu )/ { inblk = 0 }
+              inblk && /^[[:space:]]*depends on[[:space:]]*BROKEN[[:space:]]*$/ { next }
+              { print }
+            ' drivers/misc/Kconfig > drivers/misc/Kconfig.ntsync &&
+              mv drivers/misc/Kconfig.ntsync drivers/misc/Kconfig
+          }
+
+          ntsync_wired() {
+            ntsync_kconfig_wired &&
+              grep -Fq 'obj-$(CONFIG_NTSYNC)' drivers/misc/Makefile
+          }
+
+          if [[ -f drivers/misc/ntsync.c && -f include/uapi/linux/ntsync.h ]]; then
+            echo "NTSync 源码已存在（主线自带），跳过基础补丁"
+          elif [[ ! -e drivers/misc/ntsync.c && ! -e include/uapi/linux/ntsync.h ]]; then
+            wget -q "${NTSYNC_PATCH_URL}/ntsync_base.patch" ||
+              ntsync_fail "NTSync 基础补丁下载失败"
+            patch --batch --forward -p1 < ntsync_base.patch ||
+              ntsync_fail "NTSync 基础补丁应用失败（可能不兼容当前内核）"
+          else
+            ntsync_fail "NTSync 源码不完整（驱动与 uapi 头文件不匹配）"
           fi
 
-          if ! patch -p1 < "ntsync_base.patch"; then
-            ntsync_fail "NTSync 基础补丁应用失败（可能不兼容当前内核）"
+          # 平台补丁：源码、Kconfig/Makefile 接线、lockdep API 三者齐备才算已集成。
+          if ntsync_wired && ntsync_has_lockdep_api; then
+            echo "NTSync 已集成，跳过平台补丁"
+          else
+            wget -q "${NTSYNC_PATCH_URL}/${NTSYNC_PATCH}.patch" ||
+              ntsync_fail "NTSync 平台补丁 ${NTSYNC_PATCH}.patch 下载失败"
+
+            # 先 dry-run：补丁一旦部分应用（lockdep.c 改了、lockdep.h 没改）内核就无法编译，
+            # 因此只在能完整应用时才真正落盘，否则整体走本地接线/兼容层。
+            if patch --batch --forward --dry-run -p1 < "${NTSYNC_PATCH}.patch" > /tmp/ntsync_platform.log 2>&1; then
+              echo "上游平台补丁可完整应用，开始应用（含 lockdep 回移）"
+              patch --batch --forward -p1 < "${NTSYNC_PATCH}.patch" ||
+                ntsync_fail "NTSync 平台补丁应用失败（可能不兼容当前内核）"
+            else
+              echo "::notice title=NTSync 兼容层::上游平台补丁上下文不匹配，改用本地接线（功能等价）"
+              sed -n '1,30p' /tmp/ntsync_platform.log
+              EXTRA_FILES=$(grep '^diff --git' "${NTSYNC_PATCH}.patch" |
+                grep -v 'drivers/misc/Kconfig' | grep -v 'drivers/misc/Makefile' |
+                grep -v 'include/linux/lockdep.h' | grep -v 'kernel/locking/lockdep.c' || true)
+              if [ -n "$EXTRA_FILES" ]; then
+                echo "::warning title=NTSync 兼容层::平台补丁还包含未适配的改动，已跳过：$EXTRA_FILES"
+              fi
+              ntsync_wire_misc || ntsync_fail "NTSync 平台接线写入失败"
+              if ntsync_has_lockdep_api; then
+                echo "内核已提供 lockdep_assert()/LOCK_STATE_*，无需 lockdep 兼容层"
+              else
+                ntsync_inject_lockdep_compat || ntsync_fail "NTSync lockdep 兼容层注入失败"
+                if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                  echo "" >> "$GITHUB_STEP_SUMMARY"
+                  echo "> 🔧 **NTSync**：上游平台补丁与本内核上下文不匹配，已启用本地 lockdep 兼容层（功能等价，构建继续）" >> "$GITHUB_STEP_SUMMARY"
+                fi
+              fi
+            fi
           fi
-          if ! patch -p1 < "${NTSYNC_PATCH}.patch"; then
-            ntsync_fail "NTSync 平台补丁应用失败（可能不兼容当前内核）"
-          fi
+
+          # 兜底：部分版本的平台补丁只改 Kconfig（如 6.12 仅摘 BROKEN），Makefile 接线需在此确保。
+          ntsync_wired || ntsync_wire_misc || ntsync_fail "NTSync 平台接线不完整（Kconfig/Makefile）"
 
           cd ..
 
@@ -860,15 +1256,16 @@ jobs:
         if: inputs.use_zram
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
-          # 前置检查：所有补丁资源必须存在，缺失时按兼容跳过策略处理，避免修改到一半再失败
-          # 版本补丁来源：本仓库自带 zram_patch/<ver>/ 优先，SukiSU_patch 兜底；
-          # 上游尚未覆盖的版本（如 6.12）由本仓库补齐
+          # 前置检查：所有补丁资源必须存在，避免修改到一半再失败
+          # 版本补丁来源：优先仓库自带 zram/<ver>，回退 SukiSU_patch/other/zram/zram_patch/<ver>
           pick_zram_patch() {
             local name="$1"
-            if [ -f "$ZZH_PATCHES/zram_patch/${{ inputs.kernel_version }}/$name" ]; then
-              echo "$ZZH_PATCHES/zram_patch/${{ inputs.kernel_version }}/$name"
-            elif [ -f "$SUKISU_PATCHES/other/zram/zram_patch/${{ inputs.kernel_version }}/$name" ]; then
-              echo "$SUKISU_PATCHES/other/zram/zram_patch/${{ inputs.kernel_version }}/$name"
+            local local_path="$ZZH_PATCHES/zram/${{ inputs.kernel_version }}/$name"
+            local upstream_path="$SUKISU_PATCHES/other/zram/zram_patch/${{ inputs.kernel_version }}/$name"
+            if [ -f "$local_path" ]; then
+              echo "$local_path"
+            elif [ -f "$upstream_path" ]; then
+              echo "$upstream_path"
             else
               echo ""
             fi
@@ -876,59 +1273,69 @@ jobs:
           LZ4KD_PATCH=$(pick_zram_patch lz4kd.patch)
           LZ4K_OPLUS_PATCH=$(pick_zram_patch lz4k_oplus.patch)
 
+          IS_MODERN_ZRAM=false
+          case "${{ inputs.kernel_version }}" in
+            6.12|6.18) IS_MODERN_ZRAM=true ;;
+          esac
+
           MISSING=""
-          [ -d "$ZZH_PATCHES/zram/lz4" ] || MISSING="$MISSING zram/lz4"
-          [ -f "$ZZH_PATCHES/zram/apply_lz4_neon.sh" ] || MISSING="$MISSING zram/apply_lz4_neon.sh"
-          [ -d "$ZZH_PATCHES/zram/include/linux" ] || MISSING="$MISSING zram/include/linux"
+          if [ "$IS_MODERN_ZRAM" != "true" ]; then
+            [ -d "$ZZH_PATCHES/zram/lz4" ] || MISSING="$MISSING zram/lz4"
+            [ -f "$ZZH_PATCHES/zram/apply_lz4_neon.sh" ] || MISSING="$MISSING zram/apply_lz4_neon.sh"
+            [ -d "$ZZH_PATCHES/zram/include/linux" ] || MISSING="$MISSING zram/include/linux"
+          fi
           [ -d "$SUKISU_PATCHES/other/zram/lz4k" ] || MISSING="$MISSING SukiSU_patch/other/zram/lz4k"
           [ -d "$SUKISU_PATCHES/other/zram/lz4k_oplus" ] || MISSING="$MISSING SukiSU_patch/other/zram/lz4k_oplus"
-          [ -n "$LZ4KD_PATCH" ] || MISSING="$MISSING zram_patch/${{ inputs.kernel_version }}/lz4kd.patch"
-          [ -n "$LZ4K_OPLUS_PATCH" ] || MISSING="$MISSING zram_patch/${{ inputs.kernel_version }}/lz4k_oplus.patch"
+          [ -n "$LZ4KD_PATCH" ] || MISSING="$MISSING zram/${{ inputs.kernel_version }}/lz4kd.patch"
+          [ -n "$LZ4K_OPLUS_PATCH" ] || MISSING="$MISSING zram/${{ inputs.kernel_version }}/lz4k_oplus.patch"
           if [ -n "$MISSING" ]; then
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=ZRAM 已跳过::缺少 ZRAM 补丁资源:$MISSING，已跳过 ZRAM 功能"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **ZRAM / LZ4KD** 已自动跳过：缺少 ZRAM 补丁资源:$MISSING（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "ZRAM_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
             echo "::error::缺少 ZRAM 补丁资源:$MISSING"
             exit 1
           fi
 
           zram_step_fail() {
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=ZRAM 已跳过::$1，已跳过 ZRAM 功能"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **ZRAM / LZ4KD** 已自动跳过：$1（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "ZRAM_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
             echo "::error::$1"
             exit 1
           }
 
-          echo "升级 LZ4..."
-          rm -f lib/lz4/lz4_compress.c lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h lib/lz4/lz4hc_compress.c
+          if [ "$IS_MODERN_ZRAM" != "true" ]; then
+            echo "升级 LZ4..."
+            rm -f lib/lz4/lz4_compress.c lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h lib/lz4/lz4hc_compress.c
 
-          cp -r $ZZH_PATCHES/zram/lz4/* ./lib/lz4/
-          cp -r $ZZH_PATCHES/zram/include/linux/* ./include/linux/
-          if ! bash $ZZH_PATCHES/zram/apply_lz4_neon.sh; then
-            zram_step_fail "apply_lz4_neon.sh 执行失败"
-          fi
+            cp -r $ZZH_PATCHES/zram/lz4/* ./lib/lz4/
+            cp -r $ZZH_PATCHES/zram/include/linux/* ./include/linux/
+            if ! bash $ZZH_PATCHES/zram/apply_lz4_neon.sh; then
+              zram_step_fail "apply_lz4_neon.sh 执行失败"
+            fi
 
-          if [ -f "fs/f2fs/Makefile" ] && ! grep -qF "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" "fs/f2fs/Makefile"; then
-            echo "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" >> "fs/f2fs/Makefile"
+            if [ -f "fs/f2fs/Makefile" ] && ! grep -qF "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" "fs/f2fs/Makefile"; then
+              echo "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" >> "fs/f2fs/Makefile"
+            fi
+          else
+            # 6.12/6.18 启用 CONFIG_GENDWARFKSYMS 且 qcom/mtk/pixel 依赖流式 LZ4_* 符号，
+            # 保留原生 lib/lz4 与 include/linux/lz4.h 以确保 DWARF KMI CRC 与 erofs 不受影响。
+            echo "6.12/6.18 保留原生 lib/lz4（保护 gendwarfksyms KMI），集成 ZRAM 直连压缩后端..."
           fi
 
           cp -r $SUKISU_PATCHES/other/zram/lz4k/include/linux/* ./include/linux/
           cp -r $SUKISU_PATCHES/other/zram/lz4k/lib/* ./lib/
-          cp -r $SUKISU_PATCHES/other/zram/lz4k/crypto/* ./crypto/
+          if [ "$IS_MODERN_ZRAM" != "true" ]; then
+            cp -r $SUKISU_PATCHES/other/zram/lz4k/crypto/* ./crypto/
+          fi
           cp -r $SUKISU_PATCHES/other/zram/lz4k_oplus ./lib/
+
+          if [ "$IS_MODERN_ZRAM" = "true" ]; then
+            # 6.12/6.18 启用 -Werror=missing-prototypes，修复上游 lz4k/lz4kd 内部函数缺失 static。
+            sed -i 's/^inline unsigned encode_state_bytes_min(void)/static inline unsigned encode_state_bytes_min(void)/' lib/lz4k/lz4k_encode.c
+            sed -i 's/^int lz4kd_encode_delta_slow(/static int lz4kd_encode_delta_slow(/' lib/lz4kd/lz4kd_encode_delta.c
+            # 6.12/6.18 由 zram backend_lz4k_oplus 直连编解码库；移除依赖已废弃
+            # CRYPTO_ALG_TYPE_COMPRESS 接口的 lz4k.o 包装层（6.18 已彻底移除该接口）。
+            cat > lib/lz4k_oplus/Makefile <<'EOF'
+          obj-$(CONFIG_LZ4K_OPLUS) += lz4k_oplus.o
+
+          lz4k_oplus-y := lz4k_compress.o lz4k_decompress.o
+          EOF
+          fi
 
           cp "$LZ4KD_PATCH" ./lz4kd.patch
           if ! patch -p1 -F 3 < lz4kd.patch; then
@@ -938,6 +1345,16 @@ jobs:
           cp "$LZ4K_OPLUS_PATCH" ./lz4k_oplus.patch
           if ! patch -p1 -F 3 < lz4k_oplus.patch; then
             echo "::warning::lz4k_oplus.patch 应用失败，可能已应用或上下文不匹配"
+          fi
+
+          # 6.18（2026-12 / LTS 起）将 zcomp_ops 的 create_ctx/destroy_ctx 拆分为
+          # create_cctx/destroy_cctx（无状态解压可省略 dctx 以支持并发共享解压）。
+          if [ "$IS_MODERN_ZRAM" = "true" ] && grep -q 'create_cctx' drivers/block/zram/zcomp.h 2>/dev/null; then
+            sed -i 's/\.create_ctx\b/.create_cctx/g; s/\.destroy_ctx\b/.destroy_cctx/g' \
+              drivers/block/zram/backend_lz4k.c \
+              drivers/block/zram/backend_lz4kd.c \
+              drivers/block/zram/backend_lz4k_oplus.c
+            echo "已适配 zcomp_ops 拆分接口（create_cctx/destroy_cctx）"
           fi
 
       - name: 修复 6.6 WiFi/蓝牙兼容性（三星 + 小米）
@@ -990,9 +1407,8 @@ jobs:
         if: inputs.kernel_version == '5.10' || inputs.kernel_version == '5.15' || inputs.kernel_version == '6.1' || inputs.kernel_version == '6.12'
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
-          # 与 6.6 的「三星 + 小米」步骤同机制：小米 vendor 模块依赖
-          # device_find_any_child；不在 KMI 符号表里就不导出，vendor 模块
-          # 加载失败可能导致小米设备不开机。树里没有该符号表文件就跳过。
+          # 与 6.6 的「三星 + 小米」步骤同机制：小米 vendor 模块依赖 device_find_any_child；
+          # 不在 KMI 符号表里就不导出。树里没有该符号表文件就跳过。
           XIAOMI_SYMBOL_LIST="android/abi_gki_aarch64_xiaomi"
           if [ -f "$XIAOMI_SYMBOL_LIST" ]; then
             if ! grep -qF "device_find_any_child" "$XIAOMI_SYMBOL_LIST"; then
@@ -1006,7 +1422,7 @@ jobs:
           fi
 
       - name: 配置 ZRAM 选项
-        if: inputs.use_zram && env.ZRAM_SKIPPED != 'true'
+        if: inputs.use_zram
         run: |
           CONFIG_FILE="$DEFCONFIG"
 
@@ -1018,9 +1434,15 @@ jobs:
           CONFIG_CRYPTO_LZO=y
           CONFIG_ZRAM_DEF_COMP_LZ4KD=y
           EOF
-          fi
-
-          if [ "${{ inputs.kernel_version }}" != "6.6" ] && [ "${{ inputs.kernel_version }}" != "5.10" ]; then
+          elif [ "${{ inputs.kernel_version }}" = "6.12" ] || [ "${{ inputs.kernel_version }}" = "6.18" ]; then
+            # 6.12/6.18 的 CONFIG_ZRAM 声明了 select ZSMALLOC（6.18 起 ZSMALLOC 为无提示隐藏符号），
+            # 只需将 CONFIG_ZRAM 提升为内建即可自动将 ZSMALLOC 提升为 =y。
+            sed -i 's/CONFIG_ZRAM=m/CONFIG_ZRAM=y/g' "$CONFIG_FILE"
+            grep -q '^CONFIG_ZRAM=y$' "$CONFIG_FILE" || echo "CONFIG_ZRAM=y" >> "$CONFIG_FILE"
+          elif [ "${{ inputs.kernel_version }}" = "6.6" ]; then
+            echo "CONFIG_ZSMALLOC=y" >> "$CONFIG_FILE"
+            sed -i 's/CONFIG_ZRAM=m/CONFIG_ZRAM=y/g' "$CONFIG_FILE"
+          else
             if grep -q "CONFIG_ZSMALLOC" "$CONFIG_FILE"; then
               sed -i 's/CONFIG_ZSMALLOC=m/CONFIG_ZSMALLOC=y/g' "$CONFIG_FILE"
             else
@@ -1029,22 +1451,21 @@ jobs:
             sed -i 's/CONFIG_ZRAM=m/CONFIG_ZRAM=y/g' "$CONFIG_FILE"
           fi
 
-          if [ "${{ inputs.kernel_version }}" = "6.6" ]; then
-            echo "CONFIG_ZSMALLOC=y" >> "$CONFIG_FILE"
-            sed -i 's/CONFIG_ZRAM=m/CONFIG_ZRAM=y/g' "$CONFIG_FILE"
+          if [ "${{ inputs.android_version }}" = "android14" ] || [ "${{ inputs.android_version }}" = "android15" ] || [ "${{ inputs.android_version }}" = "android16" ] || [ "${{ inputs.android_version }}" = "android17" ]; then
+            # 6.12 及之前 GKI 模块清单在 modules.bzl，6.18 起迁移至 bazel/modules_private.bzl
+            for MODULE_LIST in "$KERNEL_ROOT/common/modules.bzl" "$KERNEL_ROOT/common/bazel/modules_private.bzl"; do
+              [ -f "$MODULE_LIST" ] || continue
+              sed -i '/"drivers\/block\/zram\/zram\.ko",/d; /"mm\/zsmalloc\.ko",/d' "$MODULE_LIST"
+            done
           fi
 
-          if [ "${{ inputs.android_version }}" = "android14" ] || [ "${{ inputs.android_version }}" = "android15" ] || [ "${{ inputs.android_version }}" = "android16" ]; then
-            sed -i 's/"drivers\/block\/zram\/zram\.ko",//g; s/"mm\/zsmalloc\.ko",//g' "$KERNEL_ROOT/common/modules.bzl"
-          fi
-
-          if grep -q "CONFIG_ZSMALLOC=y" "$CONFIG_FILE" && grep -q "CONFIG_ZRAM=y" "$CONFIG_FILE"; then
-            # ZRAM_BACKEND_* 仅在 6.12+ 的 Kconfig 中声明；bazel 构建的 kernel_config
-            # 会校验 fragment 中每个配置项都必须存在于 Kconfig，旧版本内核带上
-            # 这些行会直接导致编译失败，因此 6.12 以下需剔除
+          if grep -q "CONFIG_ZRAM=y" "$CONFIG_FILE"; then
+            # 6.12+ 使用直连 zcomp_ops 后端（ZRAM_BACKEND_*），不启用旧 CRYPTO_LZ4K*；
+            # 6.12 以下使用旧 crypto 接口（CRYPTO_*）。bazel kernel_config 会校验
+            # fragment 中每个配置项都必须存在于 Kconfig。
             if [ "$(printf '%s\n' "6.12" "${{ inputs.kernel_version }}" | sort -V | head -1)" = "6.12" ]; then
-              cat "$ZZH_PATCHES/config/zram.config" >> "$CONFIG_FILE"
-            else
+              grep '^CONFIG_ZRAM_BACKEND_' "$ZZH_PATCHES/config/zram.config" >> "$CONFIG_FILE"
+            elif grep -q "CONFIG_ZSMALLOC=y" "$CONFIG_FILE"; then
               grep -v '^CONFIG_ZRAM_BACKEND_' "$ZZH_PATCHES/config/zram.config" >> "$CONFIG_FILE"
             fi
           fi
@@ -1056,15 +1477,6 @@ jobs:
           bbg_fail() {
             # 回滚半成品安装，避免残留引用破坏编译
             sh /tmp/bbg_setup.sh --cleanup >/dev/null 2>&1 || true
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=BBG 已跳过::$1，已跳过 BBG 基带保护功能"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **BBG 基带保护** 已自动跳过：$1（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "BBG_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
             echo "::error::$1"
             exit 1
           }
@@ -1082,95 +1494,188 @@ jobs:
           echo "CONFIG_BBG=y" >> common/arch/arm64/configs/gki_defconfig
           sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' common/security/Kconfig
 
-      - name: 添加 网络增强配置 (IPSet + BBR)
+          # BBG blkdev_helper.c 只 include <linux/blkdev.h>，但 blkdev_get_no_open/
+          # blkdev_put_no_open 在 Linux 6.9+ 已移入私有头 block/blk.h（6.15+ 为双参
+          # 形态），导致 android17-6.18 编译报隐式声明；按头文件实际内容打兼容补丁
+          bash "$GITHUB_WORKSPACE/scripts/bbg_fixes/fix_blkdev_helper.sh" common
+
+      - name: 应用网络增强（BBRv3 / IPSet / Qdisc / CIFS）
         if: inputs.use_net_enhance
-        working-directory: ${{ env.KERNEL_ROOT }}
+        working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
+          set -euo pipefail
+
           net_fail() {
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=网络增强 已跳过::$1，已跳过 网络增强 (IPSet + BBR) 功能"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **网络增强 (IPSet + BBR)** 已自动跳过：$1（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "NET_ENHANCE_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
             echo "::error::$1"
             exit 1
           }
 
-          # 幂等写入：行已存在则跳过；符号已有赋值（含 =m）或 "# not set" 则原地替换；否则追加
-          ensure_cfg() {
-            local line="$1"
-            local cfg="${line%%=*}"
-            if grep -qxF "$line" "$DEFCONFIG"; then
-              return 0
+          echo "=== 应用网络增强（BBRv3 / IPSet / Qdisc / CIFS）==="
+          BBR3_DIR="$KERNEL_PATCHES/common/bbrv3"
+          KVER="${{ inputs.kernel_version }}"
+          AVER="${{ inputs.android_version }}"
+
+          # ---------- BBRv3 补丁：按版本分派（来自 WildKernels/kernel_patches） ----------
+          case "$AVER-$KVER" in
+            android12-5.10) BBR3_PATCH="$BBR3_DIR/0001-net-tcp-backport-BBRv3-to-android12-5.10.patch" ;;
+            android13-5.15) BBR3_PATCH="$BBR3_DIR/0001-net-tcp-backport-BBRv3-to-android13-5.15.patch" ;;
+            android14-6.1)  BBR3_PATCH="$BBR3_DIR/0001-net-tcp-backport-BBRv3-to-android14-6.1.patch" ;;
+            android15-6.6)  BBR3_PATCH="$BBR3_DIR/0001-net-tcp-backport-BBRv3-to-android15-6.6.patch" ;;
+            *) BBR3_PATCH="" ;;
+          esac
+
+          # LTS 分支的 stable 回移会使补丁上下文漂移，优先使用同名 LTS 补丁。
+          if [ -n "$BBR3_PATCH" ] && [ "${{ inputs.os_patch_level }}" = "lts" ] && [ -f "${BBR3_PATCH%.patch}-lts.patch" ]; then
+            BBR3_PATCH="${BBR3_PATCH%.patch}-lts.patch"
+          fi
+
+          # android16-6.12 无 backport 补丁，仅保留基线 BBR v1
+          if [ -n "$BBR3_PATCH" ]; then
+            [ -f "$BBR3_PATCH" ] || net_fail "BBRv3 补丁不存在：${BBR3_PATCH#"$KERNEL_PATCHES"/}"
+            echo "[*] 使用 BBRv3 补丁: $(basename "$BBR3_PATCH")"
+
+            # 6.1.192 起的 LTS 在 obsolete 块前新增 tcp_min_rcvbuf，暂无对应 LTS 补丁时
+            # 临时移开该行，应用后原样恢复，避免放宽上下文匹配引入错误。
+            SYSCTL_C="net/ipv4/sysctl_net_ipv4.c"
+            MINRCV_LINE=""
+            MINRCV_REMOVED=false
+            restore_minrcv() {
+              if [ "$MINRCV_REMOVED" = true ] && ! grep -qF "$MINRCV_LINE" "$SYSCTL_C"; then
+                sed -i "0,/^\/\* obsolete \*\/$/s||${MINRCV_LINE}\n/* obsolete */|" "$SYSCTL_C"
+                grep -qF "$MINRCV_LINE" "$SYSCTL_C" || net_fail "还原 tcp_min_rcvbuf 失败"
+              fi
+            }
+            if ! patch -p1 --dry-run --forward < "$BBR3_PATCH" >/dev/null 2>&1 \
+              && grep -A1 '^static int tcp_min_rcvbuf = [0-9]*;$' "$SYSCTL_C" 2>/dev/null | sed -n 2p | grep -q '^$'; then
+              MINRCV_LINE=$(grep -m1 '^static int tcp_min_rcvbuf = [0-9]*;$' "$SYSCTL_C")
+              sed -i '/^static int tcp_min_rcvbuf = [0-9]*;$/{N;d}' "$SYSCTL_C"
+              MINRCV_REMOVED=true
+              echo "[*] 临时移走 tcp_min_rcvbuf 以匹配月度补丁上下文"
             fi
-            if grep -Eq "^${cfg}=|^# ${cfg} is not set$" "$DEFCONFIG"; then
-              sed -i -E "s|^${cfg}=.*|${line}|; s|^# ${cfg} is not set$|${line}|" "$DEFCONFIG"
+
+            if patch -p1 --dry-run --forward < "$BBR3_PATCH" >/dev/null 2>&1; then
+              patch -p1 --no-backup-if-mismatch < "$BBR3_PATCH"
+              restore_minrcv
+              echo "[+] BBRv3 补丁已应用"
+            elif grep -q '^config TCP_CONG_BBR3' net/ipv4/Kconfig && [ -f net/ipv4/tcp_bbr3.c ]; then
+              restore_minrcv
+              echo "[*] BBRv3 补丁此前已应用，跳过"
+            elif [ "${{ inputs.os_patch_level }}" = "lts" ]; then
+              # LTS 补丁上下文失配时不写入部分内容，回退到基线 BBR v1 继续构建。
+              restore_minrcv
+              echo "::warning title=BBRv3::LTS 分支上下文已漂移，$(basename "$BBR3_PATCH") 无法应用，本次构建回退到 BBR v1"
+              BBR3_PATCH=""
             else
-              echo "$line" >> "$DEFCONFIG"
+              restore_minrcv
+              net_fail "BBRv3 补丁应用失败（${AVER}-${KVER}）"
+            fi
+            if [ -n "$BBR3_PATCH" ]; then
+              [ -f net/ipv4/tcp_bbr3.c ] || net_fail "BBRv3 补丁应用后缺少 net/ipv4/tcp_bbr3.c"
+              grep -q '^config TCP_CONG_BBR3' net/ipv4/Kconfig || net_fail "BBRv3 补丁应用后缺少 TCP_CONG_BBR3 配置项"
+            fi
+          else
+            echo "[*] ${AVER}-${KVER} 无 BBRv3 backport，使用 BBR v1"
+          fi
+
+          # 5.15.41 等旧内核缺少 tcp_snd_cwnd accessors（新 5.15 已回移），
+          # BBRv3 补丁默认依赖它们；仅在缺失时补齐。
+          if [ -n "$BBR3_PATCH" ] && ! grep -q 'tcp_snd_cwnd' include/net/tcp.h; then
+            python3 "$GITHUB_WORKSPACE/scripts/net_compat/add_tcp_snd_cwnd.py" \
+              || net_fail "旧内核 tcp_snd_cwnd 兼容处理失败"
+          fi
+
+          # 5.10 缺少 proc_dou8vec_minmax（BBRv3 依赖的 5.15+ sysctl API），补两个前置补丁
+          if [ -n "$BBR3_PATCH" ] && [ "$KVER" = "5.10" ] && ! grep -qF 'int proc_dou8vec_minmax(' include/linux/sysctl.h 2>/dev/null; then
+            for prepatch in sysctl_add_proc_dou8vec_minmax sysctl_fix_data-races_in_proc_dou8vec_minmax; do
+              if patch -p1 --dry-run < "$BBR3_DIR/$prepatch.patch" >/dev/null 2>&1; then
+                patch -p1 --no-backup-if-mismatch < "$BBR3_DIR/$prepatch.patch"
+              else
+                net_fail "5.10 sysctl 前置补丁应用失败：$prepatch"
+              fi
+            done
+            echo "[+] 5.10 sysctl 前置补丁已应用"
+          fi
+
+          set_config() {
+            local key="$1" value="$2"
+            if grep -q "^$key=" "$DEFCONFIG"; then
+              sed -i "s|^$key=.*|$key=$value|g" "$DEFCONFIG"
+            elif grep -q "^# $key is not set" "$DEFCONFIG"; then
+              sed -i "s|^# $key is not set|$key=$value|g" "$DEFCONFIG"
+            else
+              echo "$key=$value" >> "$DEFCONFIG"
             fi
           }
 
-          # 兼容性检查：BBR 与 IPSet 子系统必须存在于内核源码
-          if [ ! -f common/net/ipv4/tcp_bbr.c ]; then
-            net_fail "内核源码缺少 net/ipv4/tcp_bbr.c，无法启用 BBR"
+          # IPSet 全家桶 + netfilter 联动（各版本 Kconfig 均已验证存在）
+          for cfg in IP_SET IP_SET_BITMAP_IP IP_SET_BITMAP_IPMAC IP_SET_BITMAP_PORT \
+            IP_SET_HASH_IP IP_SET_HASH_IPMARK IP_SET_HASH_IPPORT IP_SET_HASH_IPPORTIP \
+            IP_SET_HASH_IPPORTNET IP_SET_HASH_IPMAC IP_SET_HASH_MAC \
+            IP_SET_HASH_NETPORTNET IP_SET_HASH_NET IP_SET_HASH_NETNET \
+            IP_SET_HASH_NETPORT IP_SET_HASH_NETIFACE IP_SET_LIST_SET \
+            NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_SET NETFILTER_XT_TARGET_LOG \
+            NETFILTER_XT_MATCH_RECENT IP6_NF_NAT IP6_NF_TARGET_MASQUERADE \
+            IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT; do
+            set_config "CONFIG_$cfg" y
+          done
+          set_config CONFIG_IP_SET_MAX 65534
+          # 5.10 直接使用 defconfig 值可能未生效，在源码中补上相同上限。
+          if [ "$KVER" = "5.10" ]; then
+            sed -i 's/CONFIG_IP_SET_MAX/65534/g' net/netfilter/ipset/ip_set_core.c
           fi
-          if [ ! -d common/net/netfilter/ipset ]; then
-            net_fail "内核源码缺少 net/netfilter/ipset，无法启用 IPSet"
+
+          # TCP 拥塞控制算法：已打 BBRv3 补丁的版本默认 bbr3，其余默认 bbr
+          for cfg in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_CUBIC \
+            TCP_CONG_BIC TCP_CONG_WESTWOOD TCP_CONG_HTCP; do
+            set_config "CONFIG_$cfg" y
+          done
+          if [ -n "$BBR3_PATCH" ]; then
+            set_config CONFIG_TCP_CONG_BBR3 y
+            set_config CONFIG_DEFAULT_BBR3 y
+            set_config CONFIG_DEFAULT_TCP_CONG '"bbr3"'
+          else
+            set_config CONFIG_DEFAULT_BBR y
+            set_config CONFIG_DEFAULT_TCP_CONG '"bbr"'
           fi
 
-          # BBR：5.10/5.15/6.1 需先开 ADVANCED（DEFAULT_BBR 受其门控）；
-          # 6.6/6.12 已内建 BBR，ensure_cfg 对已存在的行自动跳过
-          ensure_cfg "CONFIG_TCP_CONG_ADVANCED=y"
-          ensure_cfg "CONFIG_TCP_CONG_BBR=y"
-          ensure_cfg "CONFIG_DEFAULT_BBR=y"
-          ensure_cfg "CONFIG_NET_SCH_FQ=y"
-          ensure_cfg "CONFIG_NET_SCH_FQ_CODEL=y"
+          # 流量整形 Qdisc + 连接标记 + TTL/HopLimit + WireGuard
+          for cfg in NET_SCH_FQ NET_SCH_FQ_CODEL NET_SCH_CAKE NET_ACT_CONNMARK \
+            IP_NF_TARGET_TTL IP6_NF_TARGET_HL IP6_NF_MATCH_HL WIREGUARD; do
+            set_config "CONFIG_$cfg" y
+          done
 
-          # IPSet：GKI 各版本均未启用，全新内建（内核侧支持；用户态需配合 ipset 工具使用）
-          # IP_SET_MAX 上限 65534 已由上游 Kconfig（range 2 65534）验证，无需改源码
-          ensure_cfg "CONFIG_IP_SET=y"
-          ensure_cfg "CONFIG_IP_SET_MAX=65534"
-          ensure_cfg "CONFIG_IP_SET_BITMAP_IP=y"
-          ensure_cfg "CONFIG_IP_SET_BITMAP_IPMAC=y"
-          ensure_cfg "CONFIG_IP_SET_BITMAP_PORT=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_IP=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_IPMAC=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_IPMARK=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_IPPORT=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_IPPORTIP=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_IPPORTNET=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_MAC=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_NET=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_NETIFACE=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_NETNET=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_NETPORT=y"
-          ensure_cfg "CONFIG_IP_SET_HASH_NETPORTNET=y"
-          ensure_cfg "CONFIG_IP_SET_LIST_SET=y"
-          ensure_cfg "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y"
-          ensure_cfg "CONFIG_NETFILTER_XT_SET=y"
-          ensure_cfg "CONFIG_IP6_NF_NAT=y"
-          ensure_cfg "CONFIG_IP6_NF_TARGET_MASQUERADE=y"
+          # CIFS 网络文件系统（NETFS_SUPPORT 为隐藏符号，由 Kconfig 按需选中）
+          for cfg in CIFS NETWORK_FILESYSTEMS KEYS CIFS_XATTR CIFS_POSIX; do
+            set_config "CONFIG_$cfg" y
+          done
 
-          # 附加拥塞算法（BBR 之外的备选，各 GKI 版本符号均存在）。
-          # BIC/WESTWOOD/HTCP 在 mainline Kconfig 中 default m：开启 TCP_CONG_ADVANCED
-          # 后若不显式置 =y，会以模块形式编译（如 tcp_bic.ko）而 GKI module_outs 未声明，
-          # 导致 bazel 构建失败，故三者必须全部内建。
-          ensure_cfg "CONFIG_TCP_CONG_BIC=y"
-          ensure_cfg "CONFIG_TCP_CONG_CUBIC=y"
-          ensure_cfg "CONFIG_TCP_CONG_WESTWOOD=y"
-          ensure_cfg "CONFIG_TCP_CONG_HTCP=y"
+          # CIFS=y 会把其 Kconfig select 的 NETFS_SUPPORT / CRYPTO_LIB_ARC4 一并提升
+          # 为内建，而 GKI 模块清单仍期待对应 .ko，dist 阶段产物校验将失败，需删除
+          # 对应条目。清单位置随版本变化：6.12 及更早版本在根 modules.bzl，6.18 起
+          # 迁移到 bazel/modules_private.bzl（根 modules.bzl 仅为转发 shim）。
+          # libarc4 仅在 CIFS Kconfig 声明 select 的版本（6.18+）需要处理，更早版本
+          # 由 CONFIG_PPP_MPPE=m 维持为模块，删除反而破坏其依赖。
+          if grep -q '^CONFIG_CIFS=y$' "$DEFCONFIG"; then
+            for MODULE_LIST in modules.bzl bazel/modules_private.bzl; do
+              [ -f "$MODULE_LIST" ] || continue
+              sed -i '/"fs\/netfs\/netfs\.ko",/d' "$MODULE_LIST"
+              if grep -q 'select CRYPTO_LIB_ARC4' fs/smb/client/Kconfig 2>/dev/null || grep -q 'select CRYPTO_LIB_ARC4' fs/cifs/Kconfig 2>/dev/null; then
+                sed -i '/"lib\/crypto\/libarc4\.ko",/d' "$MODULE_LIST"
+              fi
+            done
+          fi
 
           # 写后校验：关键符号必须落盘
-          grep -q '^CONFIG_DEFAULT_BBR=y$' "$DEFCONFIG" || net_fail "BBR 默认拥塞控制配置写入校验失败"
           grep -q '^CONFIG_IP_SET=y$' "$DEFCONFIG" || net_fail "IPSet 配置写入校验失败"
           grep -q '^CONFIG_IP_SET_MAX=65534$' "$DEFCONFIG" || net_fail "IPSet 集合数上限配置写入校验失败"
           grep -q '^CONFIG_NET_SCH_FQ=y$' "$DEFCONFIG" || net_fail "FQ qdisc 配置写入校验失败"
-          grep -q '^CONFIG_NETFILTER_XT_SET=y$' "$DEFCONFIG" || net_fail "XT_SET 配置写入校验失败"
-          echo "网络增强 (IPSet + BBR) 配置已写入 defconfig"
+          grep -q '^CONFIG_CIFS=y$' "$DEFCONFIG" || net_fail "CIFS 配置写入校验失败"
+          if [ -n "$BBR3_PATCH" ]; then
+            grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr3"$' "$DEFCONFIG" || net_fail "BBRv3 默认拥塞控制配置写入校验失败"
+          else
+            grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"$' "$DEFCONFIG" || net_fail "BBR 默认拥塞控制配置写入校验失败"
+          fi
+          echo "[+] 网络增强配置完成"
 
       - name: 应用 Re-Kernel
         if: inputs.use_rekernel
@@ -1221,63 +1726,125 @@ jobs:
           sed -i '\|obj-$(CONFIG_REKERNEL) += rekernel/|d' common/drivers/Makefile 2>/dev/null || true
           sed -i '/^CONFIG_REKERNEL=y$/d; /^CONFIG_REKERNEL_NETWORK=y$/d' "$DEFCONFIG" 2>/dev/null || true
 
-          if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-            echo "::warning title=Re-Kernel 已跳过::Re-Kernel 集成失败（仓库不可用或源码不适配当前内核），已回滚并跳过该功能"
-            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-              echo "" >> "$GITHUB_STEP_SUMMARY"
-              echo "> ⏭️ **Re-Kernel** 已自动跳过：集成失败（仓库不可用或源码不适配当前内核），已回滚（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-            fi
-            echo "REKERNEL_SKIPPED=true" >> "$GITHUB_ENV"
-            exit 0
-          fi
           echo "::error::Re-Kernel 集成失败"
           exit 1
 
       - name: 配置内核选项
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
+          # KSU/KPM 依赖 KALLSYMS_ALL；基础 gki_defconfig 未显式开启时补进 fragment。
+          # 注意 kleaf 的 savedefconfig 校验发生在 fragment 应用之前，这一行影响不到它
+          # （该校验由 scripts/kleaf_fixes/disable_check_defconfig.py 关闭）。
+          grep -q '^CONFIG_KALLSYMS_ALL=y$' "$DEFCONFIG" || echo 'CONFIG_KALLSYMS_ALL=y' >> "$DEFCONFIG"
           cat >> "$DEFCONFIG" << 'EOF'
-          CONFIG_KSU=y
+          CONFIG_DEBUG_KERNEL=y
           CONFIG_TMPFS_XATTR=y
           CONFIG_TMPFS_POSIX_ACL=y
           EOF
 
-          if [ "${{ inputs.ksu_variant }}" == "SukiSU" ] || [ "${{ inputs.ksu_variant }}" == "ReSukiSU" ] || [ "${{ inputs.ksu_variant }}" == "XECKernelPro" ]; then
-            if [[ "${{ inputs.use_kpm }}" == enabled* ]] || [[ "${{ inputs.use_kpm }}" == patched* ]]; then
-              if grep -RqsE '^[[:space:]]*config[[:space:]]+KPM([[:space:]]|$)' common KernelSU 2>/dev/null; then
-                echo "CONFIG_KPM=y" >> "$DEFCONFIG"
-                # XEC 双 KPM 引擎（KernelPatch 全量引擎 + SukiSU GKI 桥接）：
-                # 内核树声明了才写，老树静默跳过（与 KPM 同款守卫）。
-                if grep -RqsE '^[[:space:]]*config[[:space:]]+KSU_KPM_AP([[:space:]]|$)' common KernelSU 2>/dev/null; then
-                  echo "CONFIG_KSU_KPM_AP=y" >> "$DEFCONFIG"
-                  echo "CONFIG_KSU_KPM_SUKI=y" >> "$DEFCONFIG"
-                else
-                  echo "::warning title=KPM 引擎已跳过::当前内核树未声明 CONFIG_KSU_KPM_AP，仅启用 legacy KPM 装载器"
-                fi
-              elif [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-                echo "::warning title=KPM 已跳过::当前 KernelSU 代码未声明 CONFIG_KPM，已跳过 KPM 功能"
-                if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                  echo "" >> "$GITHUB_STEP_SUMMARY"
-                  echo "> ⏭️ **KPM** 已自动跳过：当前 KernelSU 代码未声明 CONFIG_KPM（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-                fi
-                echo "KPM_SKIPPED=true" >> "$GITHUB_ENV"
-              else
-                echo "错误: 已请求启用 KPM，但当前 KernelSU 代码未声明 CONFIG_KPM" >&2
-                exit 1
+          # 6.18 的 modpost 只要带 -u（TRIM_UNUSED_KSYMS 白名单）就把所有导出符号
+          # 默认记成"受保护"（KSYM_FLAG_PROTECTED 写进 __kflagstab）；内核在
+          # #ifdef CONFIG_MODULE_SIG 下拒绝未签名模块引用这些符号，返回 -EACCES。
+          # 本仓库内核用构建时生成的密钥签名，官方 system_dlkm 里的模块（Google
+          # 密钥签名）一律 sig_ok=false，于是 8021q、usbnet、bluetooth 传输层等
+          # 模块全部被拒绝加载，表现为 WiFi、蓝牙、数据全断。
+          # 移除该默认标记即可（-u 的白名单裁剪行为保持不变）。
+          MODPOST_C="common/scripts/mod/modpost.c"
+          if [ -f "$MODPOST_C" ] && grep -q 'default_symbol_protected_status = true;' "$MODPOST_C"; then
+            sed -i '/default_symbol_protected_status = true;/d' "$MODPOST_C"
+            echo "modpost: 已移除导出符号默认 protected 标记（6.18 -EACCES 修复）"
+          fi
+
+          # 禁用 KSU 时源码里没有 KernelSU，CONFIG_KSU 会被 bazel defconfig 校验拒绝
+          if [ "${{ inputs.ksu_mode }}" != "禁用KSU" ]; then
+            echo "CONFIG_KSU=y" >> "$DEFCONFIG"
+          fi
+
+          # SukiSU-Nova builtin 的 ksu_avc_has_perm_compat 依赖 KSU_COMPAT_HAS_SELINUX_STATE，
+          # 但 6.6+ 的 avc_has_perm 已去掉 &selinux_state 参数（struct selinux_state 仍存在，
+          # 仅供其他用途），因此按版本判断，与 main 分支一致。
+          if [ "${{ inputs.ksu_variant }}" == "SukiSU-Nova" ]; then
+            UTIL_H="KernelSU/kernel/include/util.h"
+            if [ -f "$UTIL_H" ] && grep -q 'avc_has_perm(&selinux_state, __VA_ARGS__)' "$UTIL_H"; then
+              sed -i -E 's|^#if defined\(KSU_COMPAT_HAS_SELINUX_STATE\)$|#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0) \&\& defined(KSU_COMPAT_HAS_SELINUX_STATE)|' "$UTIL_H"
+              echo "已修正 SukiSU-Nova builtin 的 ksu_avc_has_perm_compat 版本守卫"
+            fi
+
+            # builtin unity 构建在非 debug 配置下强制 -g0；内核启用 gendwarfksyms 时
+            # core/init.o 必须仍有 DWARF，否则在 drivers/kernelsu 处中断编译。
+            # 同时 cflags.mk 在 Clang 19+ 会追加 -std=gnu23/-std=gnu2y，使 C23 原生 bool
+            # 与内核其余 -std=gnu11 对象的 typedef _Bool bool 在 BTF 去重时无法合并，
+            # 触发 6.18 resolve_btfids --fatal_warnings 失败；移除 gnu17/gnu23/gnu2y
+            # 保持与内核一致的 gnu11 即可消除重复 BTF ID。
+            CFLAGS_MK="KernelSU/kernel/kbuild-config/cflags.mk"
+            if [ -f "$CFLAGS_MK" ]; then
+              if grep -qF 'CFLAGS_core/init.o += -g0' "$CFLAGS_MK" \
+                && ! grep -qF 'CFLAGS_core/init.o += $(DEBUG_CFLAGS)' "$CFLAGS_MK"; then
+                sed -i '/^endif # CONFIG_KSU_DEBUG$/a CFLAGS_core/init.o += $(DEBUG_CFLAGS)' "$CFLAGS_MK"
+                echo "已为 SukiSU-Nova unity 对象恢复内核 DWARF 调试信息"
+              fi
+              if grep -qE '^[[:space:]]*CFLAGS_core/init\.o[[:space:]]*\+=[[:space:]]*\$\(call cc-option,[[:space:]]*-std=gnu(17|2[3xy])\)' "$CFLAGS_MK"; then
+                sed -i -E '/^[[:space:]]*CFLAGS_core\/init\.o[[:space:]]*\+=[[:space:]]*\$\(call cc-option,[[:space:]]*-std=gnu(17|2[3xy])\)/d' "$CFLAGS_MK"
+                echo "已将 SukiSU-Nova unity 对象 C 标准限制为 gnu11（避免 C23 bool 触发 BTF 重复类型 ID）"
               fi
             fi
           fi
 
-          CURRENT_SUB="${{ inputs.sub_level }}"
-          if [[ ! "$CURRENT_SUB" =~ ^[0-9]+$ ]]; then
-            CURRENT_SUB=99999
+          # SukiSU-Nova main 分支把 KSU_SUSFS 的 Kconfig 默认值设为 y；未集成 SUSFS
+          # （选择了禁用 SUSFS）
+          # 时必须显式关闭，否则 kernel_includes.h 会引用不存在的 <linux/susfs.h>
+          # 导致编译失败。仅在 KernelSU 源码确实声明该选项时写入，避免 fragment 校验失败。
+          if [ "${{ inputs.ksu_variant }}" = "SukiSU-Nova" ] && [ "${{ inputs.ksu_mode }}" != "禁用KSU" ] \
+            && [ "${{ inputs.enable_susfs }}" != "true" ]; then
+            if grep -qsE '^[[:space:]]*config[[:space:]]+KSU_SUSFS([[:space:]]|$)' KernelSU/kernel/Kconfig; then
+              echo "# CONFIG_KSU_SUSFS is not set" >> "$DEFCONFIG"
+            fi
           fi
-          if [[ "${{ inputs.ksu_variant }}" == "ReSukiSU" && "${{ inputs.android_version }}" == "android13" && "${{ inputs.kernel_version }}" == "5.15" && "$CURRENT_SUB" -ge 74 && "$CURRENT_SUB" -le 137 ]]; then
-            {
-              echo "CONFIG_KALLSYMS=y"
-              echo "CONFIG_KALLSYMS_ALL=y"
-            } >> "$DEFCONFIG"
-            # 修复 5.15.74~5.15.137: kallsyms_on_each_symbol 仅在 LIVEPATCH 下编译，导致 ReSukiSU 链接失败
+
+          # BakaSU 上游改名后 Kconfig 默认值去掉了 @%REPO_NAME%，显式加回模板，
+          # 配合 ksu_post_setup.sh 的 REPO_NAME := LingLuo 改写，管理器才能显示 @LingLuo 后缀
+          if [ "${{ inputs.ksu_variant }}" == "BakaSU" ] && [ "${{ inputs.ksu_mode }}" != "禁用KSU" ]; then
+            echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@%REPO_NAME%"' >> "$DEFCONFIG"
+          fi
+
+          if [ "${{ inputs.ksu_variant }}" == "SukiSU-Nova" ] || [ "${{ inputs.ksu_variant }}" == "BakaSU" ]; then
+            if [ "${{ inputs.use_kpm }}" == "true" ]; then
+              if grep -RqsE '^[[:space:]]*config[[:space:]]+KPM([[:space:]]|$)' common KernelSU 2>/dev/null; then
+                echo "CONFIG_KPM=y" >> "$DEFCONFIG"
+              else
+                echo "错误: 已请求启用 KPM，但当前 KernelSU 代码未声明 CONFIG_KPM" >&2
+                exit 1
+              fi
+            elif [ "${{ inputs.ksu_variant }}" == "SukiSU-Nova" ]; then
+              # 上游 KPM 已默认启用，选择关闭时必须显式覆盖默认值。
+              echo "# CONFIG_KPM is not set" >> "$DEFCONFIG"
+            fi
+          elif [ "${{ inputs.ksu_variant }}" == "FinaSU" ]; then
+            if [ "${{ inputs.use_kpm }}" == "true" ]; then
+              echo "::warning title=KPM 不适用::FinaSU 不支持 KPM，已忽略该选项继续构建"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                echo "" >> "$GITHUB_STEP_SUMMARY"
+                echo "> ⏭️ **KPM** 已忽略：FinaSU 变体不支持 KPM（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          fi
+
+          # FinaSU + SUSFS：选择 SUSFS Inline hook 后端；匹配的 50_add 补丁
+          # 提供直接 ksu_handle_* 调用点，FinaSU Kbuild 会在编译期校验。
+          # 若当前内核/补丁缺少 hook 点，回退 Tracepoint，避免编译失败。
+          if [ "${{ inputs.ksu_variant }}" == "FinaSU" ] && [ "${{ inputs.enable_susfs }}" == "true" ]; then
+            chmod +x KernelSU/kernel/tools/check_susfs_inline.sh 2>/dev/null || true
+            if grep -q '^config KSU_HOOK_SUSFS_INLINE' KernelSU/kernel/Kconfig 2>/dev/null \
+              && bash KernelSU/kernel/tools/check_susfs_inline.sh common >/dev/null 2>&1; then
+              echo "CONFIG_KSU_HOOK_SUSFS_INLINE=y" >> "$DEFCONFIG"
+              echo "FinaSU: 已选择 SUSFS Inline hook 后端"
+            else
+              echo "::warning title=SUSFS Inline 回退::当前内核缺少内联 hook 调用点，回退到 Tracepoint 后端"
+            fi
+          fi
+
+          if [ "${{ inputs.kernel_version }}" == "5.15" ]; then
+            # kallsyms_on_each_symbol 仅在 LIVEPATCH 下编译，导致旧版 5.15 链接失败
             KALLSYMS_C="./common/kernel/kallsyms.c"
             if [ -f "$KALLSYMS_C" ] \
               && grep -qF 'int kallsyms_on_each_symbol' "$KALLSYMS_C" \
@@ -1288,21 +1855,16 @@ jobs:
             fi
           fi
 
-          sed -i 's/check_defconfig//' ./common/build.config.gki
+          [ -f ./common/build.config.gki ] && sed -i 's/check_defconfig//' ./common/build.config.gki
 
       - name: 添加 SUSFS 配置
         if: inputs.enable_susfs
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
-          # 部分变体（如 XECKernelPro）的 KernelSU 源码未内置 SUSFS，Kconfig 中不存在
-          # CONFIG_KSU_SUSFS_* 定义；若仍写入 defconfig，bazel 的 trim 校验会因符号
-          # 未生效（actual ''）直接判定构建失败，故先探测再写入。
+          # 部分变体 / 旧树的 KernelSU 源码未声明 CONFIG_KSU_SUSFS；仍写 defconfig 会让
+          # bazel 的 trim 校验因符号未生效直接失败 → 先探测再写。
           if ! grep -RqsE '^[[:space:]]*config[[:space:]]+KSU_SUSFS([[:space:]]|$)' common KernelSU 2>/dev/null; then
             echo "::warning title=SUSFS 已跳过::当前 KernelSU 代码未声明 CONFIG_KSU_SUSFS，已跳过 SUSFS 配置"
-            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-              echo "" >> "$GITHUB_STEP_SUMMARY"
-              echo "> ⏭️ **SUSFS** 已自动跳过：当前 KernelSU 代码未声明 \`CONFIG_KSU_SUSFS\`（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-            fi
             echo "SUSFS_SKIPPED=true" >> "$GITHUB_ENV"
             exit 0
           fi
@@ -1322,42 +1884,40 @@ jobs:
       - name: 配置内核名称
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
-          # 内核树根：两种构建（build.sh 与 kleaf/bazel）的内核源码都在 common/，
-          # 差别只在构建仓库的位置（build/）。旧代码把 kleaf 的 KROOT 设成 "."，
-          # setlocalversion 就被写进了不存在的 ./scripts/（旧 sed 有 || true 掩盖，
-          # stub 的重定向没有，一炸整片 6.x job）。
-          KROOT="./common"
           if [ -f "build/build.sh" ]; then
             sed -i 's/-dirty//' ./common/scripts/setlocalversion
           else
             sed -i '/^[[:space:]]*"protected_exports_list"[[:space:]]*:[[:space:]]*"android\/abi_gki_protected_exports_aarch64",$/d' ./common/BUILD.bazel
-            sed -i '/kmi_symbol_list_strict_mode/d' ./common/BUILD.bazel
+            # 6.12/6.18 用 protected_module_names_list 生成"受保护符号导出"清单。本仓库内核
+            # 用构建时生成的密钥签名，官方 system_dlkm 里的模块（Google 密钥签名）会被当作
+            # 未签名模块，导出 rfkill_*/hci_* 等受保护符号时直接被拒绝加载（exports
+            # protected symbol），表现为 WiFi/蓝牙消失。移除该属性即可关闭导出侧校验。
+            sed -i '/^[[:space:]]*protected_module_names_list[[:space:]]*=[[:space:]]*":gki_[a-z0-9_]*_protected_module_names",$/d' ./common/BUILD.bazel
+            # kmi_symbol_list_strict_mode 在 android17-6.18 是多行 select({...})，
+            # 整行 sed 只删首行会留下残缺字典导致 BUILD.bazel 语法错误，
+            # 改用脚本按属性/字典条目/select 块三种形态完整移除
+            python3 "$GITHUB_WORKSPACE/scripts/kleaf_fixes/strip_kmi_strict_mode.py" ./common/BUILD.bazel
+            # kleaf 对 kernel_aarch64 默认 check_defconfig="minimized"（savedefconfig 必须与
+            # gki_defconfig 一致，且在 KSU fragment 应用之前执行）。SukiSU-Nova 的 KPM
+            # `select KALLSYMS_ALL`，kconfig 据此把它当作默认值，savedefconfig 便省略
+            # CONFIG_KALLSYMS_ALL=y 导致校验失败；与 build.sh 路径一样关闭该校验
+            python3 "$GITHUB_WORKSPACE/scripts/kleaf_fixes/disable_check_defconfig.py" ./common/BUILD.bazel
             rm -rf ./common/android/abi_gki_protected_exports_*
             sed -i "/stable_scmversion_cmd/s/-maybe-dirty//g" ./build/kernel/kleaf/impl/stamp.bzl
           fi
 
           VERSION_INPUT=$(echo "${{ inputs.version }}" | tr -d '[:space:]')
-          if [ -n "$VERSION_INPUT" ]; then
-            CLEAN_VERSION=$(echo "$VERSION_INPUT" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+//')
-            perl -i -0777 -pe 's/(.*)echo "\$\{KERNELVERSION\}\$\{file_localversion\}\$\{config_localversion\}\$\{LOCALVERSION\}\$\{scm_version\}"/$1echo "\$\{KERNELVERSION\}'"${CLEAN_VERSION}"'"/s' ./common/scripts/setlocalversion 2>/dev/null || true
-            sed -i "\$s|echo \"\$res\"|echo \"${CLEAN_VERSION}\"|" ./common/scripts/setlocalversion 2>/dev/null || true
-            sed -i '/^CONFIG_LOCALVERSION=/ s/="\([^"]*\)"/="'"$CLEAN_VERSION"'"/' ./common/arch/arm64/configs/gki_defconfig
-          else
-            # ===== 原厂身份对齐（2026-10-26 春秋检测 Tampered kernel 根因修复）=====
-            # 真机取证 rembrandt 原厂串：5.10.168-android12-9-00002-gf3c080171fd5-ab10346004
-            #   (build-user@build-host) ... #1 SMP PREEMPT Mon Jun 19 09:18:11 UTC 2023
-            # 首轮 a15 产物实测：6.6.50-android15-8-g<hash>-ab…-4k (kleaf@build-host)
-            # Tampered 触发点 = 缺 -ab<BID> 尾 + 实时构建时间；kleaf 身份 kleaf@build-host
-            # 也偏离原厂。KMI 段来源实测：build.sh 树在 localversion* 文件里，
-            # kleaf 树靠工作流 case 表（首轮产物即如此）。
-            # KMI 段实测：build.config.constants 在 5.x repo-sync 树里不存在
-            #（a12-168 三轮探针），build.config.constants 兜底只对部分 6.x 有效 ——
-            # 干脆全部烘焙真实值：a12=android12-9（rembrandt 原厂串实证）、
-            # a13=android13-8（本仓 kernel_profiles 实证文件名），
-            # a14/a15/a16 沿用首轮产物实证的 android14-11 / android15-8 / android16-5。
+          if [ "${{ inputs.ksu_variant }}" == "XECKernelPro" ]; then
+            # ===== XECKernelPro 原厂身份对齐（与 build-susfs-gki.yml 同表）=====
+            # 版本串形如 <KERNELVERSION><kmi>-g<hash>-ab<BID>：KMI 段优先从树内
+            # build.config.constants (BRANCH/KMI_GENERATION) 读，读不到用实测表；
+            # 哈希取内核源码 HEAD 的 12 位；不带 -4k 尾、不用实时构建时间。
+            KROOT="./common"
             case "${{ inputs.android_version }}-${{ inputs.kernel_version }}" in
               "android12-5.10") XEC_BID="ab10346004"; XEC_KMI="-android12-9" ;;
+              "android13-5.10") XEC_BID="ab10093001"; XEC_KMI="-android13-2" ;;
               "android13-5.15") XEC_BID="ab10475596"; XEC_KMI="-android13-8" ;;
+              "android14-5.15") XEC_BID="ab11245601"; XEC_KMI="-android14-6" ;;
               "android14-6.1")  XEC_BID="ab11570021"; XEC_KMI="-android14-11" ;;
               "android15-6.6")  XEC_BID="ab12653098"; XEC_KMI="-android15-8" ;;
               "android16-6.12") XEC_BID="ab13924671"; XEC_KMI="-android16-5" ;;
@@ -1367,8 +1927,6 @@ jobs:
             {
               echo '#!/bin/sh'
               echo '# XECKernelPro: deterministic GKI-style scmversion.'
-              echo '# KMI segment comes from the tree build.config.constants'
-              echo '# (BRANCH + KMI_GENERATION), with the workflow table as fallback.'
               echo 'root="$(cd "$(dirname "$0")/.." && pwd)"'
               echo "gh=\"\$(git -C \"\$root\" rev-parse --short=12 HEAD 2>/dev/null || echo ${XEC_GHASH})\""
               echo 'lv=""'
@@ -1392,12 +1950,34 @@ jobs:
             chmod +x "$KROOT/scripts/setlocalversion"
             if [ ! -f "build/build.sh" ]; then
               # kleaf：清掉 defconfig 的 CONFIG_LOCALVERSION（6.x 的 KMI 由 stub 提供，
-              # 保留会双重拼接）；5.x 树保留原值无害（stub 已用 constants 表接管 KMI）。
+              # 保留会双重拼接）；并回 build-user@build-host 身份。
               sed -i '/^CONFIG_LOCALVERSION=/d' ./common/arch/arm64/configs/gki_defconfig 2>/dev/null || true
-              # kleaf 的 stamp 把构建身份写死为 kleaf@build-host，偏离原厂
-              # build-user@build-host。定向改回（找不到模式就跳过，不阻塞构建）。
               sed -i 's/\(KBUILD_BUILD_USER[", =:]*\)"kleaf"/\1"build-user"/g; s/\(KBUILD_BUILD_USER[", =:]*\)kleaf/\1build-user/g' \
                 ./build/kernel/kleaf/impl/stamp.bzl 2>/dev/null || true
+            fi
+          elif [ -n "$VERSION_INPUT" ]; then
+            CLEAN_VERSION=$(echo "$VERSION_INPUT" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+//')
+            perl -i -0777 -pe 's/(.*)echo "\$\{KERNELVERSION\}\$\{file_localversion\}\$\{config_localversion\}\$\{LOCALVERSION\}\$\{scm_version\}"/$1echo "\$\{KERNELVERSION\}'"${CLEAN_VERSION}"'"/s' ./common/scripts/setlocalversion 2>/dev/null || true
+            sed -i "\$s|echo \"\$res\"|echo \"${CLEAN_VERSION}\"|" ./common/scripts/setlocalversion 2>/dev/null || true
+            sed -i '/^CONFIG_LOCALVERSION=/ s/="\([^"]*\)"/="'"$CLEAN_VERSION"'"/' ./common/arch/arm64/configs/gki_defconfig
+          elif [ ! -f "build/build.sh" ]; then
+            cd ./common
+            BID="ab$((RANDOM % 90000000 + 10000000))"
+            GHASH=$(git rev-parse --verify HEAD | cut -c1-13)
+            case "${{ inputs.android_version }}-${{ inputs.kernel_version }}" in
+              "android14-6.1")  KMI_TAG="android14-11" ;;
+              "android15-6.6")  KMI_TAG="android15-8" ;;
+              "android16-6.12") KMI_TAG="android16-5" ;;
+              *) KMI_TAG="${{ inputs.android_version }}" ;;
+            esac
+
+            if [ "${{ inputs.kernel_version }}" = "6.1" ]; then
+              KMI_LOCAL="-${KMI_TAG}-g${GHASH}-${BID}-4k"
+              sed -i "\$s|echo \"\$res\"|echo \"${KMI_LOCAL}\"|" ./scripts/setlocalversion 2>/dev/null || true
+              sed -i "/^CONFIG_LOCALVERSION=/ s/=\"[^\"]*\"/=\"${KMI_LOCAL}\"/" ./arch/arm64/configs/gki_defconfig 2>/dev/null || true
+            else
+              SUFFIX="-${KMI_TAG}-g${GHASH}-${BID}"
+              perl -i -0777 -pe 's/(.*)echo "\$\{KERNELVERSION\}\$\{file_localversion\}\$\{config_localversion\}\$\{LOCALVERSION\}\$\{scm_version\}"/$1echo "\$\{KERNELVERSION\}'"${SUFFIX}"'\$\{config_localversion\}"/s' ./scripts/setlocalversion 2>/dev/null || true
             fi
           fi
 
@@ -1414,7 +1994,7 @@ jobs:
 
             TIME_REGEX='^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( ?[1-9]|0[1-9]|[12][0-9]|3[01]) ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] UTC [0-9]{4}$'
             if [[ ! "$INPUT_TIME" =~ $TIME_REGEX ]]; then
-              echo "::error title=构建时间格式错误::自定义构建时间必须形如 Sun Dec  1 08:10:00 UTC 2026，请删除多余前缀并使用两位日期。"
+              echo "::error title=构建时间格式错误::自定义构建时间必须形如 Tue Dec  1 08:10:00 UTC 2026，请删除多余前缀并使用两位日期。"
               exit 1
             fi
 
@@ -1434,27 +2014,30 @@ jobs:
             fi
 
             DATESTR="$NORMALIZED_TIME"
-          else
-            # 各 KMI 烙 GKI 年代真实构建时间（原厂串取证；2026 实时时间会直接判 Tampered）。
-            # a12 取 rembrandt 原厂串实测值；其余取该 KMI 官方发布年代内的真实工作日时间。
+          elif [ "${{ inputs.ksu_variant }}" == "XECKernelPro" ]; then
+            # XECKernelPro：各 KMI 烙 GKI 年代真实构建时间（与 build-susfs-gki.yml 同表）。
             case "${{ inputs.android_version }}-${{ inputs.kernel_version }}" in
               "android12-5.10") DATESTR="Mon Jun 19 09:18:11 UTC 2023" ;;
+              "android13-5.10") DATESTR="Wed Mar 15 07:22:41 UTC 2023" ;;
               "android13-5.15") DATESTR="Thu Sep 14 06:31:02 UTC 2023" ;;
+              "android14-5.15") DATESTR="Tue Nov 14 05:09:12 UTC 2023" ;;
               "android14-6.1")  DATESTR="Wed Feb 14 08:12:47 UTC 2024" ;;
               "android15-6.6")  DATESTR="Tue Nov 19 10:05:33 UTC 2024" ;;
               "android16-6.12") DATESTR="Mon Aug 25 09:40:12 UTC 2025" ;;
               *) DATESTR="$(date -u +'%a %b %d %T UTC %Y')" ;;
             esac
+          else
+            DATESTR="$(TZ='CST-8' date +'%a %b %d %T UTC %Y')"
           fi
 
           echo "使用构建时间: $DATESTR"
           echo "KBUILD_BUILD_TIMESTAMP=$DATESTR" >> "$GITHUB_ENV"
           echo "KBUILD_BUILD_VERSION=1" >> "$GITHUB_ENV"
-          # 构建身份=build-user@build-host（Google GKI / 小米原厂串实测一致）。
-          # build.sh 默认就是这个值；kleaf 路径由 stamp.bzl 定向 sed 兜底（见上一步），
-          # 这里再 export 一层 env 以防 stamp 未覆盖的路径。
-          echo "KBUILD_BUILD_USER=build-user" >> "$GITHUB_ENV"
-          echo "KBUILD_BUILD_HOST=build-host" >> "$GITHUB_ENV"
+          if [ "${{ inputs.ksu_variant }}" == "XECKernelPro" ]; then
+            # 构建身份 = build-user@build-host（Google GKI / 小米原厂串实测一致）。
+            echo "KBUILD_BUILD_USER=build-user" >> "$GITHUB_ENV"
+            echo "KBUILD_BUILD_HOST=build-host" >> "$GITHUB_ENV"
+          fi
 
           # 统一处理 mkcompile_h 补丁
           f="$KERNEL_ROOT/common/scripts/mkcompile_h"
@@ -1501,13 +2084,15 @@ jobs:
               echo "编译尝试: $ATTEMPT"
               echo "开始时间: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
               echo "当前 KSU 最新提交日期: ${KSU_LATEST_COMMIT_DATE}"
-              echo "当前 SUSFS 最新提交日期: ${SUSFS_LATEST_COMMIT_DATE}"
+              echo "当前 SUSFS 最新提交日期: ${SUSFS_LATEST_COMMIT_DATE:-未启用}"
               set -ex
               cd "$KERNEL_ROOT"
 
-              sed -i 's/BUILD_SYSTEM_DLKM=1/BUILD_SYSTEM_DLKM=0/' ./common/build.config.gki.aarch64
-              sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' ./common/build.config.gki.aarch64
-              sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' ./common/build.config.gki.aarch64
+              if [ -f ./common/build.config.gki.aarch64 ]; then
+                sed -i 's/BUILD_SYSTEM_DLKM=1/BUILD_SYSTEM_DLKM=0/' ./common/build.config.gki.aarch64
+                sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' ./common/build.config.gki.aarch64
+                sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' ./common/build.config.gki.aarch64
+              fi
 
               if [ -f "build/build.sh" ]; then
                 LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" || exit 1
@@ -1525,7 +2110,9 @@ jobs:
                   FRAG_FLAG="--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment"
                 fi
                 LTO_FLAG="--lto=thin"
-                if [ "${{ inputs.kernel_version }}" = "6.12" ]; then
+                # 6.12 及更新的 GKI 在 bazel 下固定 none
+                KVER_NUM="${{ inputs.kernel_version }}"
+                if [ "$(printf '%s\n' "6.12" "$KVER_NUM" | sort -V | head -1)" = "6.12" ]; then
                   LTO_FLAG="--lto=none"
                 fi
                 tools/bazel build --disk_cache=/home/runner/.cache/bazel --config=fast $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
@@ -1533,7 +2120,7 @@ jobs:
               fi
 
               echo "当前 KSU 最新提交日期: ${KSU_LATEST_COMMIT_DATE}"
-              echo "当前 SUSFS 最新提交日期: ${SUSFS_LATEST_COMMIT_DATE}"
+              echo "当前 SUSFS 最新提交日期: ${SUSFS_LATEST_COMMIT_DATE:-未启用}"
               echo "如果日期不同或相差过远则补丁失效、编译失败"
             } 2>&1 | tee "$LOG_FILE"
 
@@ -1582,73 +2169,6 @@ jobs:
           retention-days: 7
           compression-level: 9
 
-      - name: 应用 KPM 补丁（构建期修补 Image）
-        if: startsWith(inputs.use_kpm, 'patched') && (inputs.ksu_variant == 'SukiSU' || inputs.ksu_variant == 'ReSukiSU')
-        run: |
-          set -e
-          if [ "${{ inputs.android_version }}" == "android12" ] || [ "${{ inputs.android_version }}" == "android13" ]; then
-            TARGET_PATH="$KERNEL_ROOT/out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist"
-          else
-            TARGET_PATH="$KERNEL_ROOT/bazel-bin/common/kernel_aarch64"
-          fi
-          echo "KPM 补丁目标目录: $TARGET_PATH"
-          if [ ! -f "$TARGET_PATH/Image" ]; then
-            echo "::error::未找到 $TARGET_PATH/Image，无法应用 KPM 补丁"
-            exit 1
-          fi
-
-          cd "$TARGET_PATH"
-          # patch_linux 为内置 kpimg 的 kptools：无参数运行时默认读取 ./Image 并输出 ./oImage
-          if ! cp -f "$SUKISU_PATCHES/kpm/patch_linux" ./patch; then
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=KPM 已跳过::未找到 KPM 修补工具 $SUKISU_PATCHES/kpm/patch_linux，已跳过 KPM 构建期修补，使用未修补 Image"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **KPM（构建期修补）** 已自动跳过：未找到 KPM 修补工具 $SUKISU_PATCHES/kpm/patch_linux（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "KPM_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            echo "::error::未找到 KPM 修补工具 $SUKISU_PATCHES/kpm/patch_linux"
-            exit 1
-          fi
-          chmod 755 ./patch
-          if ! ./patch; then
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=KPM 已跳过::patch_linux 执行失败（可能不适配当前内核版本），已跳过 KPM 构建期修补，使用未修补 Image"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **KPM（构建期修补）** 已自动跳过：patch_linux 执行失败（可能不适配当前内核版本）（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "KPM_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            echo "::error::KPM 修补工具执行失败"
-            exit 1
-          fi
-          if [ ! -f ./oImage ]; then
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=KPM 已跳过::KPM 补丁未生成 oImage（patch_linux 可能不适配当前内核版本），已跳过 KPM 构建期修补，使用未修补 Image"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **KPM（构建期修补）** 已自动跳过：KPM 补丁未生成 oImage（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "KPM_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            echo "::error::KPM 补丁未生成 oImage，patch_linux 可能不适配当前内核版本"
-            exit 1
-          fi
-          mv -f ./oImage ./Image
-          echo "已用 kptools 在构建期完成 KPM 修补"
-
-          # 用修补后的 Image 重新生成 lz4，保证 boot-lz4 变体同样支持 KPM
-          if [ -f ./Image.lz4 ]; then
-            lz4 -f -9 --content-size ./Image ./Image.lz4
-            echo "已用修补后的 Image 重新生成 Image.lz4"
-          fi
-          echo "刷入 AnyKernel3 或任意 boot 镜像时无需再打 KPM 补丁"
-
       - name: 准备 Boot 镜像
         run: |
           mkdir -p bootimgs
@@ -1669,7 +2189,7 @@ jobs:
         if: inputs.artifact_upload_mode == '上传全部'
         run: |
           cd "$ANYKERNEL3"
-          ZIP_NAME="${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-AnyKernel3.zip"
+          ZIP_NAME="${AK3_NAME}-AnyKernel3.zip"
           mv ../Image ./Image
           zip -r "../$ZIP_NAME" ./*
 
@@ -1712,7 +2232,7 @@ jobs:
           cp ./boot-lz4.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot-lz4.img
 
       - name: 构建 Boot 镜像 (Android 13+)
-        if: inputs.android_version == 'android13' || inputs.android_version == 'android14' || inputs.android_version == 'android15' || inputs.android_version == 'android16'
+        if: inputs.android_version == 'android13' || inputs.android_version == 'android14' || inputs.android_version == 'android15' || inputs.android_version == 'android16' || inputs.android_version == 'android17'
         working-directory: bootimgs
         run: |
           gzip -n -k -f -9 ./Image > ./Image.gz
@@ -1759,7 +2279,7 @@ jobs:
         if: inputs.artifact_upload_mode != '上传全部'
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ inputs.ksu_variant }}_kernel-${{ env.CONFIG }}-AnyKernel3
+          name: ${{ env.AK3_NAME }}-AnyKernel3
           path: "AnyKernel3-package/*"
           if-no-files-found: error
           compression-level: 9
@@ -1768,7 +2288,7 @@ jobs:
         if: inputs.artifact_upload_mode == '上传全部'
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ inputs.ksu_variant }}_kernel-${{ env.CONFIG }}
+          name: ${{ env.AK3_NAME }}-AnyKernel3
           path: |
             *AnyKernel3.zip
             *.img
