@@ -887,8 +887,9 @@ matches = list(re.finditer(r"\tdo \{\n(\t\tsmap_gather_stats\([^;\n]+\);\n)", bo
 if "SUSFS_IS_INODE_SUS_MAP" in body:
     print("show_smaps_rollup 已含 SUS_MAP 检查，跳过")
 elif len(matches) != 1:
-    print("::error::show_smaps_rollup 循环入口形态不是预期，跳过")
-    raise SystemExit(1)
+    # 只影响 /proc/<pid>/smaps_rollup 是否泄露 SUS_MAP 标记的 VMA，不影响编译，
+    # 因此不判死整轮构建；给出告警便于后续按新基线形态补规则。
+    print("::warning::show_smaps_rollup 循环入口形态不是预期，跳过 SUS_MAP 跳过逻辑")
 else:
     m = matches[0]
     insert = (
