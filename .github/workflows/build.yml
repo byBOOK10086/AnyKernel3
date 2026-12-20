@@ -1410,15 +1410,18 @@ jobs:
           # 与 6.6 的「三星 + 小米」步骤同机制：小米 vendor 模块依赖 device_find_any_child；
           # 不在 KMI 符号表里就不导出。树里没有该符号表文件就跳过。
           XIAOMI_SYMBOL_LIST="android/abi_gki_aarch64_xiaomi"
-          if [ -f "$XIAOMI_SYMBOL_LIST" ]; then
-            if ! grep -qF "device_find_any_child" "$XIAOMI_SYMBOL_LIST"; then
-              echo "device_find_any_child" >> "$XIAOMI_SYMBOL_LIST"
-              echo "已为小米追加 device_find_any_child 符号导出"
-            else
-              echo "device_find_any_child 已在小米符号表中"
-            fi
-          else
+          if [ ! -f "$XIAOMI_SYMBOL_LIST" ]; then
             echo "::notice::${{ inputs.kernel_version }} 树无 android/abi_gki_aarch64_xiaomi，跳过小米符号追加"
+          elif ! grep -rqsE 'EXPORT_SYMBOL(_GPL)?\(device_find_any_child\)' drivers include kernel 2>/dev/null; then
+            # kleaf 的 kmi_symbol_list_strict_mode 会核对每条 ABI 符号都在 ksymtab 里；
+            # 基线没导出这个符号时写进列表只会把构建判死（a14-5.15 实测：
+            # "Symbols missing from the ksymtab: device_find_any_child"）。
+            echo "::notice::基线内核未导出 device_find_any_child，跳过小米符号表追加"
+          elif ! grep -qF "device_find_any_child" "$XIAOMI_SYMBOL_LIST"; then
+            echo "device_find_any_child" >> "$XIAOMI_SYMBOL_LIST"
+            echo "已为小米追加 device_find_any_child 符号导出"
+          else
+            echo "device_find_any_child 已在小米符号表中"
           fi
 
       - name: 配置 ZRAM 选项
