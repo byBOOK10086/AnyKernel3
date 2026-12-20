@@ -872,7 +872,8 @@ if [[ -f fs/proc/task_mmu.c.rej ]] \
     && ! sed -n '/^static int show_smaps_rollup(struct seq_file \*m, void \*v)/,/^}/p' fs/proc/task_mmu.c \
       | grep -qF 'SUSFS_IS_INODE_SUS_MAP'; then
     echo "为 show_smaps_rollup 手工补入 SUS_MAP 跳过逻辑（6.12.69+ 上下文漂移）"
-    python3 - <<'PYEOF'
+    SMAPS_OUT="$(mktemp)"
+    python3 - <<'PYEOF' | tee "$SMAPS_OUT"
 import re
 
 p = "fs/proc/task_mmu.c"
@@ -905,13 +906,18 @@ else:
     )
     s = s[:start] + body[:m.start()] + insert + body[m.end():] + s[end:]
     open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
-    print("show_smaps_rollup: 已补入 SUS_MAP 跳过逻辑")
+    print("PATCHED")
 PYEOF
-    if ! sed -n '/^static int show_smaps_rollup(struct seq_file \*m, void \*v)/,/^}/p' fs/proc/task_mmu.c \
-      | grep -qF 'SUSFS_IS_INODE_SUS_MAP'; then
-      echo "::error::show_smaps_rollup SUS_MAP 跳过逻辑手工补丁失败，请人工核对 fs/proc/task_mmu.c"
-      exit 1
+    if grep -q '^PATCHED$' "$SMAPS_OUT"; then
+      if ! sed -n '/^static int show_smaps_rollup(struct seq_file \*m, void \*v)/,/^}/p' fs/proc/task_mmu.c \
+        | grep -qF 'SUSFS_IS_INODE_SUS_MAP'; then
+        echo "::error::show_smaps_rollup SUS_MAP 跳过逻辑手工补丁失败，请人工核对 fs/proc/task_mmu.c"
+        rm -f "$SMAPS_OUT"
+        exit 1
+      fi
+      echo "show_smaps_rollup: 已补入 SUS_MAP 跳过逻辑"
     fi
+    rm -f "$SMAPS_OUT"
   fi
 
   # 拒绝内容已全部补齐，删除 .rej，避免继续污染 Rejects 产物
