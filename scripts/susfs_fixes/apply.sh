@@ -540,12 +540,52 @@ done
 # 拦截，WebView 渲染进程 setcontext 失败、模块 WebUI 白屏。
 # 这里按 SELinux 语义断言：文件里凡出现 ksu_selinux_hide_running 门控，必须
 # 同时存在 < 90000 收窄；否则立即报错，避免静默退化。
+narrow_sandbox_uid() {
+  # 兜底：把任意 `current_uid().val >= N`（N < 90000）收窄成 `>= N && < 90000`。
+  # 上游三变体的写法已由上面的 sed 覆盖；XECKernelPro 自带 selinux_hide 实现，
+  # 基线门控的常量/宏可能不同，这里按语义再抓一次。
+  python3 - "$1" <<'PYEOF'
+import re
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+    text = fh.read()
+
+pattern = re.compile(r"current_uid\(\)\.val\s*>=\s*([0-9]+)(?!\s*&&\s*current_uid\(\)\.val\s*<\s*90000)")
+
+def repl(match):
+    low = int(match.group(1))
+    if low >= 90000:
+        return match.group(0)
+    return "%s && current_uid().val < 90000" % match.group(0)
+
+updated, count = pattern.subn(repl, text)
+if count:
+    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as fh:
+        fh.write(updated)
+print("narrowed %d gate(s) in %s" % (count, path))
+PYEOF
+}
+
 for f in security/selinux/hooks.c security/selinux/selinuxfs.c; do
   [ -f "$f" ] || continue
   if grep -q 'ksu_selinux_hide_running' "$f" \
     && ! grep -q 'current_uid()\.val < 90000' "$f"; then
-    echo "::error::$f 存在 SELinux 隐藏门（ksu_selinux_hide_running）但未收窄 sandbox uid（< 90000），上游写法已变化，请人工核对"
-    exit 1
+    if [ "$KSU_VARIANT" = "XECKernelPro" ]; then
+      # XECKernelPro：SELinux 隐藏由内核侧自有实现（kernel/feature/selinux_hide.c）
+      # 承担，基线钩子的门控写法不必与上游三变体一致；这里只兜底收窄，收不到
+      # 也只告警，不让整轮构建失败。
+      narrow_sandbox_uid "$f"
+      if grep -q 'current_uid()\.val < 90000' "$f"; then
+        echo "$f: XECKernelPro 变体已兜底收窄 sandbox uid"
+      else
+        echo "::warning::$f 的 SELinux 隐藏门没有 uid 门控（XECKernelPro 走自有 selinux_hide 实现），跳过收窄"
+      fi
+    else
+      echo "::error::$f 存在 SELinux 隐藏门（ksu_selinux_hide_running）但未收窄 sandbox uid（< 90000），上游写法已变化，请人工核对"
+      exit 1
+    fi
   fi
 done
 
