@@ -1220,6 +1220,42 @@ PYEOF
   echo "::notice::$SUSFS_SRC 的 include hunk 上下文漂移，已按需补入 linux/susfs_def.h"
 done
 
+# 5.15.223+ 实测：主补丁加在 fs/namespace.c 顶部的那一个 hunk 整段被拒，它同时带
+# include、SUSFS extern 声明和 CL_COPY_MNT_NS 定义；同文件后续 hunk 却已写入并用到
+# 这些符号。这里按上游原文整块补回，避免 "use of undeclared identifier 'CL_COPY_MNT_NS'".
+if [ -f fs/namespace.c ] \
+  && grep -q 'CL_COPY_MNT_NS' fs/namespace.c \
+  && ! grep -qE '#define[[:space:]]+CL_COPY_MNT_NS' fs/namespace.c; then
+  python3 - <<'PYEOF'
+path = "fs/namespace.c"
+with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+    lines = fh.read().split("\n")
+
+decls = [
+    "",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+    "extern bool susfs_is_current_ksu_domain(void);",
+    "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;",
+    "",
+    "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */",
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+]
+
+anchor_idx = None
+for i, line in enumerate(lines):
+    if line.strip() == "#include <linux/susfs_def.h>":
+        anchor_idx = i
+        break
+if anchor_idx is None:
+    raise SystemExit("fs/namespace.c has no susfs_def.h include to anchor on")
+lines[anchor_idx + 1:anchor_idx + 1] = decls
+with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as fh:
+    fh.write("\n".join(lines))
+print("为 fs/namespace.c 补回 SUSFS extern 声明与 CL_COPY_MNT_NS 定义")
+PYEOF
+  echo "::notice::fs/namespace.c 顶部 hunk 上下文漂移，已按上游原文补回 extern/CL_COPY_MNT_NS"
+fi
+
 # 守护：补完仍缺 include 说明不是简单的上下文漂移，给出可读错误而不是等编译炸
 for SUSFS_SRC in $SUSFS_SRCS; do
   [ -f "$SUSFS_SRC" ] || continue
