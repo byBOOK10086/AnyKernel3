@@ -1182,6 +1182,33 @@ if [[ "$ANDROID_VERSION" == "android16" && "$KERNEL_VERSION" == "6.12" ]]; then
   fi
 fi
 
+# 修复：老基线（5.15.x 早期 sublevel）里主补丁的两个 include hunk 上下文漂移被拒，
+# 但同文件后续 hunk 已成功写入 SUSFS 宏调用 → 缺 include 只会编译失败
+# （SUSFS_IS_INODE_* 隐式声明）。这里按需把 include 补回，语义与主补丁一致。
+for SUSFS_SRC in fs/proc/task_mmu.c fs/namespace.c; do
+  [[ -f "$SUSFS_SRC" ]] || continue
+  if grep -qE 'SUSFS_IS_INODE_|CL_COPY_MNT_NS' "$SUSFS_SRC" \
+    && ! grep -qF '#include <linux/susfs_def.h>' "$SUSFS_SRC"; then
+    python3 - "$SUSFS_SRC" <<'PYEOF'
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+    lines = fh.read().split("\n")
+
+linux_includes = [i for i, line in enumerate(lines) if line.startswith("#include <linux/")]
+anchor = linux_includes[-1] if linux_includes else None
+if anchor is None:
+    sys.exit("no <linux/...> include to anchor on in " + path)
+lines.insert(anchor + 1, "#include <linux/susfs_def.h>")
+with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as fh:
+    fh.write("\n".join(lines))
+print("已补入 linux/susfs_def.h: " + path)
+PYEOF
+    echo "::notice::$SUSFS_SRC 的 include hunk 上下文漂移，已按需补入 linux/susfs_def.h"
+  fi
+done
+
 # 守护：主补丁若再次因上下文漂移漏掉 susfs_def.h，在这里给出可读错误，
 # 而不是等到编译 fs/proc/task_mmu.c 时才报一串 SUSFS_IS_INODE_* 隐式声明
 for SUSFS_SRC in fs/proc/task_mmu.c fs/namespace.c; do
