@@ -1183,14 +1183,19 @@ if [[ "$ANDROID_VERSION" == "android16" && "$KERNEL_VERSION" == "6.12" ]]; then
   fi
 fi
 
-# 修复：老基线（5.15.x 早期 sublevel）里主补丁的两个 include hunk 上下文漂移被拒，
-# 但同文件后续 hunk 已成功写入 SUSFS 宏调用 → 缺 include 只会编译失败
-# （SUSFS_IS_INODE_* 隐式声明）。这里按需把 include 补回，语义与主补丁一致。
-for SUSFS_SRC in fs/proc/task_mmu.c fs/namespace.c; do
-  [[ -f "$SUSFS_SRC" ]] || continue
-  if grep -qE 'SUSFS_IS_INODE_|CL_COPY_MNT_NS' "$SUSFS_SRC" \
-    && ! grep -qF '#include <linux/susfs_def.h>' "$SUSFS_SRC"; then
-    python3 - "$SUSFS_SRC" <<'PYEOF'
+# 修复：部分基线（5.15.x 早期 sublevel、6.12.58 等）里主补丁的 include hunk 因上下文
+# 漂移被拒，但同文件后续 hunk 已写入 SUSFS 调用 → 缺 include 只会在编译时炸
+# （"implicit declaration of function 'susfs_is_current_proc_no_su'" 之类）。
+# 这里扫描所有用到 SUSFS 接口的 .c，按需把 include 补回，语义与主补丁一致。
+SUSFS_MACRO_RE='susfs_is_current_proc_no_su|susfs_is_sdcard_android_data_not_decrypted|susfs_is_current_ksu_domain|SUSFS_IS_INODE_|CL_COPY_MNT_NS'
+SUSFS_SRCS="$(grep -rlE "$SUSFS_MACRO_RE" fs include kernel mm 2>/dev/null | grep -E '\.c$' || true)"
+for SUSFS_SRC in $SUSFS_SRCS; do
+  [ -f "$SUSFS_SRC" ] || continue
+  grep -qF '#include <linux/susfs_def.h>' "$SUSFS_SRC" && continue
+  case "$SUSFS_SRC" in
+    include/*) continue ;;
+  esac
+  python3 - "$SUSFS_SRC" <<'PYEOF'
 import sys
 
 path = sys.argv[1]
@@ -1206,15 +1211,16 @@ with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") a
     fh.write("\n".join(lines))
 print("已补入 linux/susfs_def.h: " + path)
 PYEOF
-    echo "::notice::$SUSFS_SRC 的 include hunk 上下文漂移，已按需补入 linux/susfs_def.h"
-  fi
+  echo "::notice::$SUSFS_SRC 的 include hunk 上下文漂移，已按需补入 linux/susfs_def.h"
 done
 
-# 守护：主补丁若再次因上下文漂移漏掉 susfs_def.h，在这里给出可读错误，
-# 而不是等到编译 fs/proc/task_mmu.c 时才报一串 SUSFS_IS_INODE_* 隐式声明
-for SUSFS_SRC in fs/proc/task_mmu.c fs/namespace.c; do
-  [[ -f "$SUSFS_SRC" ]] || continue
-  if grep -qE 'SUSFS_IS_INODE_|CL_COPY_MNT_NS' "$SUSFS_SRC" \
+# 守护：补完仍缺 include 说明不是简单的上下文漂移，给出可读错误而不是等编译炸
+for SUSFS_SRC in $SUSFS_SRCS; do
+  [ -f "$SUSFS_SRC" ] || continue
+  case "$SUSFS_SRC" in
+    include/*) continue ;;
+  esac
+  if grep -qE "$SUSFS_MACRO_RE" "$SUSFS_SRC" \
     && ! grep -qF '#include <linux/susfs_def.h>' "$SUSFS_SRC"; then
     echo "::error::$SUSFS_SRC 使用了 SUSFS 宏但缺少 linux/susfs_def.h，主补丁 hunk 未应用"
     exit 1
